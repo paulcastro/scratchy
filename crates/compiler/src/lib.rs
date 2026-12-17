@@ -18,6 +18,8 @@
 pub mod info;
 pub use info::{BackboneDumpRegistration, BucketDump, VariantDump};
 
+pub mod tensor_forward;
+
 pub use scratchy_ir::{CanonicalParams, KvCacheScales, KvCodec, model_facts};
 pub use scratchy_ir::{KvOffset, KvOffsets, RowsExtern};
 // A compiled model's per-layer KV geometry (`ScratchyWeights::kv_layer_geometry`), as the macro

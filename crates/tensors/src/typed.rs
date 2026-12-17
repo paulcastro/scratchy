@@ -9,6 +9,9 @@
 
 use std::marker::PhantomData;
 
+mod host;
+pub use host::{HostShape, HostTensor, S4, S5, Slot, TensorWorkload, Workload};
+
 /// The type-level unsigned integers a dim's number is: `typenum`, re-exported so the code the bake
 /// emits names it through this crate.
 pub use typenum;
