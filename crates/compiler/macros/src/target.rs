@@ -68,6 +68,8 @@ pub struct StructCx<'a> {
 /// the pieces of the struct the pipeline derived, which each target assembles behind its own
 /// loader traits.
 pub struct LoadCx<'a> {
+    /// Whether this is the standalone tensor loader rather than a serving forward.
+    pub tensor: bool,
     /// The constructor the body ends in (`Weights`).
     pub weights_ctor: &'a TokenStream,
     /// One `let` per weight field, each the field's load plan.
@@ -133,6 +135,8 @@ pub struct TensorCx<'a> {
     /// Sorted, unique registry names from the lowered graph.
     pub ops: &'a [&'static str],
     pub variants: &'a [TensorVariant<'a>],
+    /// Host fields in parameter (and runtime slot) order.
+    pub inputs: &'a [String],
 }
 
 /// One canonical tensor variant, with a lowered tape input per exact workload.
@@ -140,6 +144,8 @@ pub struct TensorVariant<'a> {
     pub model: &'a ModelParams,
     pub program: Program,
     pub tapes: Vec<TensorTape>,
+    pub(crate) inferred: &'a Inferred,
+    pub(crate) manifest: &'a crate::weights_manifest::WeightsManifest,
 }
 
 /// The shared compiler output for one tensor workload, in the order `admit` indexes.

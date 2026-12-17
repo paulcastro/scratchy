@@ -691,6 +691,8 @@ pub type MoeExpertBits<'f> = dyn Fn(u32, LayerId, ExpertBody) -> [Option<PackedB
 pub struct CanonicalAt<'a> {
     pub stem: &'a str,
     pub m: u64,
+    /// Standalone tensor carriers have no serving prologue.
+    pub tensor: bool,
     /// The buckets it stands for, `m` among them: each runs its tape, codec guards realized at `m`.
     pub buckets: &'a [u64],
     /// The rows of its result the forward's caller reads: a decoder's sampled logits, an
@@ -828,6 +830,7 @@ pub fn lower_canonical(
     let CanonicalAt {
         stem,
         m,
+        tensor,
         buckets,
         rows,
     } = at;
@@ -927,7 +930,7 @@ pub fn lower_canonical(
         named: Default::default(),
         read: Default::default(),
     }
-    .records()
+    .records(tensor)
     .map_err(Steps)?;
     let rolled = assemble(&tp.rolled, &records, MoeBits::Repacked).map_err(Steps)?;
     let unrolled = assemble(&tp.unrolled, &records, MoeBits::Repacked).map_err(Steps)?;

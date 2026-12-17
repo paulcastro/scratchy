@@ -295,9 +295,18 @@ pub struct InputWrites {
 impl InputWrites {
     /// `src`, staged for the head of `to`.
     pub(super) fn stage(&mut self, to: &Buffer, src: &[u8]) {
+        self.stage_at(to, 0, src);
+    }
+
+    pub(super) fn stage_at(&mut self, to: &Buffer, offset: usize, src: &[u8]) {
         let at = self.raw(src);
         let (to, len) = (to.clone(), src.len());
-        self.ops.push(InputWrite::Staged { to, at, len });
+        self.ops.push(InputWrite::Staged {
+            to,
+            offset,
+            at,
+            len,
+        });
     }
 
     /// `src`, staged for the device to read in place: its offset in `staged`.
@@ -312,8 +321,13 @@ impl InputWrites {
 /// One of [`InputWrites::ops`], in order.
 #[derive(Debug)]
 pub(super) enum InputWrite {
-    /// `len` bytes of `staged` from `at`, to the head of `to`.
-    Staged { to: Buffer, at: usize, len: usize },
+    /// `len` bytes of `staged` from `at`, to `offset` in `to`.
+    Staged {
+        to: Buffer,
+        offset: usize,
+        at: usize,
+        len: usize,
+    },
     /// `range` of `to`, every byte `byte`.
     Fill {
         to: Buffer,
@@ -338,6 +352,53 @@ pub(super) enum InputWrite {
 }
 
 impl RuntimeBindings {
+    /// The runtime for a carrier without decoder state.
+    pub(crate) fn tensor(
+        device: &super::__re::Device,
+        host_tensors: Vec<scratchy_tensors::GpuTensor<crate::MetalHome>>,
+    ) -> Self {
+        let unused = crate::mtl4_dispatch::shared_zeroed(device, 16);
+        Self {
+            input_ids: unused.clone(),
+            positions: unused.clone(),
+            cu_seqlens_q: crate::mtl4_dispatch::shared_zeroed(device, 8),
+            seq_used_k: unused.clone(),
+            span_ids: unused.clone(),
+            slot_mappings: Vec::new(),
+            block_tables: Vec::new(),
+            layer_to_group: Vec::new(),
+            kv_cache_k: Vec::new(),
+            kv_cache_v: Vec::new(),
+            block_unrotated_flags: Vec::new(),
+            int8: None,
+            num_tokens_u32: crate::mtl4_dispatch::shared_zeroed(device, 4),
+            num_sample_rows_u32: unused.clone(),
+            sample_indices: unused.clone(),
+            gdn_state_conv: Vec::new(),
+            gdn_state_ssm: Vec::new(),
+            gdn_lanes_conv: Vec::new(),
+            gdn_lanes_ssm: Vec::new(),
+            gdn_state_indices: unused.clone(),
+            gdn_is_fresh: unused.clone(),
+            vision_rope_freqs: unused.clone(),
+            pixels: unused.clone(),
+            vision_pos_embeds: unused.clone(),
+            target_hidden: unused.clone(),
+            host_tensors,
+            mm_embeds: unused.clone(),
+            mm_dst_rows: unused.clone(),
+            mrope_cos_sin: unused.clone(),
+            vision_cu_seqlens_full: unused.clone(),
+            vision_cu_seqlens_window: unused.clone(),
+            vision_window_index: unused.clone(),
+            vision_reverse_indices: unused.clone(),
+            vision_position_ids: unused.clone(),
+            draft_capture: unused,
+            draft: None,
+            written: WrittenExtents::default(),
+        }
+    }
+
     /// A layer's KV-cache group index. Falls back to group 0 when
     /// `layer_to_group` is empty (placeholder/empty runtimes that never
     /// dispatch a paged-cache kernel) or shorter than `layer` — uniform

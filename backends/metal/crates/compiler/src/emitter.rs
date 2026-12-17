@@ -6,7 +6,7 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use scratchy_forward_compiler_macro::quantization::Storage;
 use scratchy_forward_compiler_macro::target::{
-    DispatchCx, KvStore, LoadCx, ModelCx, ModelEmission, TargetEmitter,
+    DispatchCx, KvStore, LoadCx, ModelCx, ModelEmission, TargetEmitter, TensorCx,
 };
 use scratchy_target_metal::tape::codes::CodesFormat;
 use scratchy_tensors::stored::Row;
@@ -15,6 +15,10 @@ use scratchy_tensors::stored::Row;
 pub struct Metal;
 
 impl TargetEmitter for Metal {
+    fn tensor_player(&self, cx: &TensorCx<'_>) -> TokenStream {
+        crate::tensor_player::emit(cx, self)
+    }
+
     fn name(&self) -> &'static str {
         "metal"
     }
@@ -95,6 +99,7 @@ impl TargetEmitter for Metal {
 
     fn load_fn(&self, cx: &LoadCx<'_>) -> TokenStream {
         let LoadCx {
+            tensor,
             weights_ctor,
             lets,
             field_shorthand,
@@ -102,6 +107,40 @@ impl TargetEmitter for Metal {
             rope_context_init,
             ..
         } = cx;
+        let body = quote! {
+            #packed_splits_prelude
+            #(#lets)*
+            let weights = #weights_ctor {
+                #(#field_shorthand,)*
+                #rope_context_init
+                metal_pool: ::std::sync::OnceLock::new(),
+                metal_guest: ::std::sync::OnceLock::new(),
+            };
+            let class = ::scratchy_target_metal::interpreter::metal::device_class(
+                gw.allocator().device(),
+            )
+            .map_err(|e| ::anyhow::anyhow!("{e}"))?;
+            // SAFETY: this load placed every codes tensor `weights` holds but those it was
+            // lent (stored by their lender), and no command has read one.
+            unsafe {
+                <#weights_ctor as ::scratchy_target_metal::interpreter::metal::BindSources>
+                    ::store_codes(&weights, class)
+            };
+            Ok(weights)
+        };
+        if *tensor {
+            return quote! {
+                /// Load the checkpoint fields for this tensor carrier.
+                pub fn load(
+                    gw: &mut crate::__gpu::weights::GpuWeights,
+                    _stream: crate::__gpu::LoadStream,
+                    _max_model_len: usize,
+                    _tp_rank: u8,
+                ) -> ::anyhow::Result<Weights> {
+                    #body
+                }
+            };
+        }
         quote! {
             /// The `stream` is `()` and unused; the body shares the canonical's `lets`
             /// and `field_shorthand`. The
@@ -115,25 +154,7 @@ impl TargetEmitter for Metal {
                 max_model_len: usize,
                 tp_rank: u8,
             ) -> ::anyhow::Result<Weights> {
-                #packed_splits_prelude
-                #(#lets)*
-                let weights = #weights_ctor {
-                    #(#field_shorthand,)*
-                    #rope_context_init
-                    metal_pool: ::std::sync::OnceLock::new(),
-                    metal_guest: ::std::sync::OnceLock::new(),
-                };
-                let class = ::scratchy_target_metal::interpreter::metal::device_class(
-                    gw.allocator().device(),
-                )
-                .map_err(|e| ::anyhow::anyhow!("{e}"))?;
-                // SAFETY: this load placed every codes tensor `weights` holds but those it was
-                // lent (stored by their lender), and no command has read one.
-                unsafe {
-                    <#weights_ctor as ::scratchy_target_metal::interpreter::metal::BindSources>
-                        ::store_codes(&weights, class)
-                };
-                Ok(weights)
+                #body
             }
         }
     }
@@ -179,10 +200,12 @@ impl TargetEmitter for Metal {
                 Ok(RopeTables { #(#tables),* })
             }
         };
+        let empty_default = (cx.tensor && tables.is_empty()).then(|| quote!(#[derive(Default)]));
         quote! {
             /// The model's RoPE tables, built for the positions its pool's KV cache reaches
             /// ([`Weights::rope_tables`]).
             #[cfg(scratchy_target = "metal")]
+            #empty_default
             pub struct RopeTables {
                 #(pub #tables: #table,)*
             }

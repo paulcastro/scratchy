@@ -1,0 +1,7 @@
+{
+  "configs": ["affine-pair/affine-pair-tiny"],
+  "tensors": {
+    "proj.weight": [2, 2],
+    "proj.bias": [2]
+  }
+}

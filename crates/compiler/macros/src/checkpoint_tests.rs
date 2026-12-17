@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Every `weights.json` declaration against a real checkpoint. Each fixture under
-//! `tests/weight_headers/` is one public checkpoint's safetensors header entries (its tensors outside
-//! the layer stacks and the first layer of each layer kind, range-read with no weights downloaded),
-//! with the committed configs it is checked under. Each weight a carrier reads is found under the
+//! `tests/weight_headers/` records safetensors header entries from a public checkpoint (its tensors
+//! outside the layer stacks and the first layer of each layer kind, range-read with no weights
+//! downloaded) or the synthetic affine smoke checkpoint, with the configs checked under it.
+//! Each weight a carrier reads is found under the
 //! name the loader reads it by (`codegen::safetensors_prefix`; a head's under its
 //! `checkpoint_prefix`) and must hold the shape its declaration states under the config's bounds.
 //!

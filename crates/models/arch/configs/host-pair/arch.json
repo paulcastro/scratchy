@@ -1,0 +1,6 @@
+{
+  "inputs": {
+    "a": ["input0_t", "input0_h", "input0_w", "input0_c"],
+    "b": ["input0_t", "input0_h", "input0_w", "input0_c"]
+  }
+}

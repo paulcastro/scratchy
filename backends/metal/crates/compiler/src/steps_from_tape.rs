@@ -511,7 +511,7 @@ impl Recording<'_> {
         slot
     }
 
-    pub fn records(&self) -> Result<StepRecords, StepRefusal> {
+    pub fn records(&self, tensor: bool) -> Result<StepRecords, StepRefusal> {
         self.alias_invariant()?;
         // A construct fences as one, on its first row: some row of it must always run — one never
         // elided nor guarded, or one of two under complementary guards.
@@ -532,7 +532,11 @@ impl Recording<'_> {
         if let Some((g, _)) = groups.iter().find(|(_, guards)| !runs(guards)) {
             return Err(canonical_refusal(Refused::GroupNeverRuns(*g)));
         }
-        let (head, skip) = self.head()?;
+        let (head, skip) = if tensor {
+            (Vec::new(), None)
+        } else {
+            self.head()?
+        };
         // Each op's row holds the arena operands its recording named.
         let per_op = (0..self.l.input.ops.len())
             .map(|i| {

@@ -27,6 +27,7 @@ default = []
 # Per-arch gates. `arch-<name>` selects the arch: a target's models build emits
 # it as `pub mod <name>`. Vision arches also pull their shared text decoder and
 # state `vision`. (The models build scans dsl/*.py.)
+arch-affine-pair = []
 arch-commandr = []
 arch-gemma2 = []
 arch-gemma3 = []
@@ -37,6 +38,7 @@ arch-glm4-moe-lite = []
 arch-glm4-moe-lite-mtp = []
 arch-gpt-oss = []
 arch-granite = []
+arch-host-pair = []
 arch-llama = []
 arch-locateanything = ["arch-qwen2", "vision"]
 arch-mistral = []
@@ -66,6 +68,7 @@ arch-qwen3-moe = []
 vision = []
 
 all-arches = [
+    "arch-affine-pair",
     "arch-commandr",
     "arch-gemma2",
     "arch-gemma3",
@@ -74,6 +77,7 @@ all-arches = [
     "arch-glm4-moe",
     "arch-gpt-oss",
     "arch-granite",
+    "arch-host-pair",
     "arch-llama",
     "arch-locateanything",
     "arch-mistral",
@@ -124,6 +128,7 @@ all-arches = [
 # `arch-<name>` gate, so enabling one model is enough to compile that arch's
 # module.
 # commandr (2 configs)
+"affine-pair-tiny" = ["arch-affine-pair"]
 "c4ai-command-r-v01" = ["arch-commandr"]
 "c4ai-command-r-v01-parity-tiny" = ["arch-commandr"]
 "command-r-1-layer" = ["arch-commandr"]
@@ -202,6 +207,7 @@ all-arches = [
 "micro-g3.3-8b-instruct-1b" = ["arch-granite"]
 
 # llama (12 configs)
+"host-pair-tiny" = ["arch-host-pair"]
 "llama-2-13b" = ["arch-llama"]
 "llama-2-13b-parity-tiny" = ["arch-llama"]
 "llama-2-70b" = ["arch-llama"]
@@ -336,6 +342,7 @@ all-arches = [
 
 # `<arch>` (bare arch name) — every checked-in config for that one arch,
 # i.e. `model/granite` is shorthand for "all granite models".
+"affine-pair" = ["affine-pair-tiny"]
 "commandr" = [
     "c4ai-command-r-v01",
     "c4ai-command-r-v01-parity-tiny",
@@ -405,6 +412,7 @@ all-arches = [
     "granite-4.2-8b",
     "micro-g3.3-8b-instruct-1b",
 ]
+"host-pair" = ["host-pair-tiny"]
 "llama" = [
     "llama-2-13b",
     "llama-2-13b-parity-tiny",
@@ -541,6 +549,7 @@ all-arches = [
 # `all` — every checked-in config, every arch (CI's full-scope build);
 # reached as `model/all` from scratchy-cli.
 all = [
+    "affine-pair-tiny",
     "c4ai-command-r-v01",
     "c4ai-command-r-v01-parity-tiny",
     "command-r-1-layer",
@@ -589,6 +598,7 @@ all = [
     "granite-4.2-3b",
     "granite-4.2-8b",
     "micro-g3.3-8b-instruct-1b",
+    "host-pair-tiny",
     "llama-2-13b",
     "llama-2-13b-parity-tiny",
     "llama-2-7b",

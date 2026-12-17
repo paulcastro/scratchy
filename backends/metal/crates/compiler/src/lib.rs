@@ -28,5 +28,6 @@ pub mod static_tape;
 pub mod steps_from_tape;
 /// The shared tape metal lowers from, re-rolled.
 pub mod tape_program;
+mod tensor_player;
 
 pub use emitter::Metal;

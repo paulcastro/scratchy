@@ -249,18 +249,26 @@ pub fn emit(c: &Carrier<'_>, base_bounds: &mut BTreeSet<String>) -> Result<Strin
         )
     };
     let aliases = carrier_aliases(c, named, base_bounds)?;
+    let (weights_decl, weights_init) = if tensor && cx.fields.is_empty() {
+        (String::new(), String::new())
+    } else {
+        (
+            format!(
+                "    /// The weights it reads, at their declared shapes.\n    pub struct Weights {{\n{weights}    }}\n\n"
+            ),
+            format!("        let w = Weights {{\n{init}        }};\n"),
+        )
+    };
     Ok(format!(
         "/// `{file}`, typed: its weights as `weights.json` declares them (its bundles as its configs\n\
          /// derive them), and its program over the op signatures.\n\
          pub mod {module} {{\n\
-         \x20   use super::*;\n\n{aliases}{inputs_decl}\
-         \x20   /// The weights it reads, at their declared shapes.\n\
-         \x20   pub struct Weights {{\n{weights}    }}\n\n\
+         \x20   use super::*;\n\n{aliases}{inputs_decl}{weights_decl}\
          \x20   /// `{file}`'s program, statement for statement.\n\
          \x20   pub fn forward{generic}(tr: &Trace) {{\n\
          \x20       tr.program(&[{locals}]);\n\
          \x20       let inputs = {input_expr};\n\
-         \x20       let w = Weights {{\n{init}        }};\n{body}    }}\n\
+         {weights_init}{body}    }}\n\
          }}\n",
         file = c.file,
         module = c.module,

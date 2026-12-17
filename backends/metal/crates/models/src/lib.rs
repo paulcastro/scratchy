@@ -54,6 +54,10 @@ mod __metal_bake {
 // off the modules it emitted.
 include!(concat!(env!("OUT_DIR"), "/metal_models.rs"));
 
+#[cfg(compiled_arch = "affine_pair")]
+#[path = "arch/affine_pair.rs"]
+pub mod affine_pair;
+
 #[cfg(compiled_arch = "commandr")]
 #[path = "arch/commandr.rs"]
 pub mod commandr;
@@ -93,6 +97,10 @@ pub mod gpt_oss;
 #[cfg(compiled_arch = "granite")]
 #[path = "arch/granite.rs"]
 pub mod granite;
+
+#[cfg(compiled_arch = "host_pair")]
+#[path = "arch/host_pair.rs"]
+pub mod host_pair;
 
 #[cfg(compiled_arch = "llama")]
 #[path = "arch/llama.rs"]

@@ -2276,6 +2276,7 @@ fn emit_weights_struct(
     // The target's canonical `load`, over the shared per-accessor load plans, and its own items on
     // `Weights` over the same pieces.
     let load_cx = crate::target::LoadCx {
+        tensor: !model.arch.inputs.is_empty(),
         weights_ctor: &weights_ctor,
         lets: &lets,
         field_shorthand: &field_shorthand,
@@ -4988,43 +4989,8 @@ pub fn emit_model(
     // The fields' typed handles, from the tape's accessor set: the struct holds them, and a
     // target's resolver reaches each through its source slot.
     // Its `__dims` declares every bound its tile outputs name too: the arena's extents' markers.
-    let model_dims = |accs: Option<&[WeightAccessor]>| {
-        let mut dims = accs.map_or_else(ModelDims::default, |accs| {
-            // Each field's codes as its load plan keeps them: the very plan its load is emitted
-            // from.
-            let codes = |a: &WeightAccessor| {
-                let plan = plan_field_load(a, program, fuf, model, manifest);
-                packed_codes_of(&plan)
-            };
-            // The bundles its ops read whole, as the bundle loaders' dims derive them.
-            let config = crate::bundles::BundleConfig {
-                bounds: &model.bounds,
-                activation: &model.expert_activation,
-            };
-            let bundles = crate::bundles::derive(program, &config)
-                .unwrap_or_else(|e| panic!("`{}`: its bundles: {e}", model.source_stem));
-            let groups = group_accessors_by_base(accs);
-            let mut dims = ModelDims::of(&groups, program, inferred, &codes, &bundles)
-                .unwrap_or_else(|e| {
-                    panic!("[weights] {}: its weights' types: {e}", model.source_stem)
-                });
-            // Each field family's structs, from the very plans its load is emitted from.
-            for a in accs {
-                let plan = plan_field_load(a, program, fuf, model, manifest);
-                if let FieldLoad::Stored(load) = &plan
-                    && let crate::stored::StoredSource::Tied(table) = &load.source
-                {
-                    (dims.tied).insert(accessor_base_layer(a).0, table.to_string());
-                }
-                if let Some(held) = layer_holding(&plan) {
-                    dims.hold(accessor_base_layer(a).0, held);
-                }
-            }
-            dims
-        });
-        dims.declare_tile_bounds(fuf, model);
-        dims
-    };
+    let model_dims =
+        |accs: Option<&[WeightAccessor]>| model_dims(program, fuf, model, manifest, inferred, accs);
     // ⭐ THE MODEL'S FACTS (#1083), computed ONCE here and handed to the target, whose every
     // consumer reads them: its weight struct, its lowering and the per-canonical
     // `CanonicalParams` impl. Every fact is a field of this one value; nothing downstream
@@ -5059,6 +5025,90 @@ pub fn emit_model(
         #items
     };
     (tokens, weights_packed_rows)
+}
+
+fn model_dims(
+    program: &Program,
+    fuf: &Fuf,
+    model: &ModelParams,
+    manifest: &crate::weights_manifest::WeightsManifest,
+    inferred: &crate::shape::Inferred,
+    accs: Option<&[WeightAccessor]>,
+) -> ModelDims {
+    let mut dims = accs.map_or_else(ModelDims::default, |accs| {
+        // Each field's codes as its load plan keeps them: the very plan its load is emitted
+        // from.
+        let codes = |a: &WeightAccessor| {
+            let plan = plan_field_load(a, program, fuf, model, manifest);
+            packed_codes_of(&plan)
+        };
+        // The bundles its ops read whole, as the bundle loaders' dims derive them.
+        let config = crate::bundles::BundleConfig {
+            bounds: &model.bounds,
+            activation: &model.expert_activation,
+        };
+        let bundles = crate::bundles::derive(program, &config)
+            .unwrap_or_else(|e| panic!("`{}`: its bundles: {e}", model.source_stem));
+        let groups = group_accessors_by_base(accs);
+        let mut dims = ModelDims::of(&groups, program, inferred, &codes, &bundles)
+            .unwrap_or_else(|e| panic!("[weights] {}: its weights' types: {e}", model.source_stem));
+        // Each field family's structs, from the very plans its load is emitted from.
+        for a in accs {
+            let plan = plan_field_load(a, program, fuf, model, manifest);
+            if let FieldLoad::Stored(load) = &plan
+                && let crate::stored::StoredSource::Tied(table) = &load.source
+            {
+                (dims.tied).insert(accessor_base_layer(a).0, table.to_string());
+            }
+            if let Some(held) = layer_holding(&plan) {
+                dims.hold(accessor_base_layer(a).0, held);
+            }
+        }
+        dims
+    });
+    dims.declare_tile_bounds(fuf, model);
+    dims
+}
+
+/// Emit a tensor carrier's weights and facts through the ordinary canonical loader.
+pub fn emit_tensor_weights(
+    variant: &crate::target::TensorVariant<'_>,
+    accessors: &[WeightAccessor],
+    emitter: &dyn crate::target::TargetEmitter,
+) -> (ModelDims, scratchy_ir::model_facts::ModelFacts, TokenStream) {
+    let tape = &variant.tapes[0];
+    let mut model = variant.model.clone();
+    model.bounds.clone_from(&tape.bounds);
+    // A standalone carrier has channel widths, not a decoder residual stream.
+    // The pool still requires a positive width in its common model facts.
+    model
+        .bounds
+        .entry("hidden_size".into())
+        .or_insert_with(|| *tape.inputs[0].last().expect("declared input has a width") as u64);
+    let program = &variant.program;
+    let dims = model_dims(
+        program,
+        &tape.fuf,
+        &model,
+        variant.manifest,
+        variant.inferred,
+        Some(accessors),
+    );
+    let facts = fill_canonical_params(&model, 1, &tape.fuf, None, crate::target::KvStore::Dense);
+    let params = emit_canonical_params_impl(facts);
+    let (weights, _) = emit_weights_struct(
+        program,
+        &tape.fuf,
+        Some(accessors),
+        &dims,
+        &model,
+        variant.manifest,
+        WeightsEmitMode::Canonical,
+        false, // The exact checkpoint fingerprint was emitted with the workload contracts.
+        None,
+        emitter,
+    );
+    (dims, facts, quote! { #weights #params })
 }
 
 /// Unused — consumers used to reach this by name from tests.
@@ -5322,6 +5372,10 @@ mod tests {
             ) else {
                 continue;
             };
+            // Tensor configs declare host inputs, not decoder attention or a residual stream.
+            if !model.arch.inputs.is_empty() {
+                continue;
+            }
             let arch = (path.parent().and_then(|d| d.file_name()))
                 .expect("a config sits in its arch's directory")
                 .to_string_lossy();

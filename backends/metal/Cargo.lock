@@ -3013,6 +3013,7 @@ dependencies = [
  "half",
  "objc2-metal",
  "proc-macro2",
+ "safetensors",
  "scratchy-core-common",
  "scratchy-core-config",
  "scratchy-core-model",
@@ -3031,6 +3032,7 @@ dependencies = [
  "scratchy-vision",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokenizers",
 ]
 

@@ -469,6 +469,13 @@ jobs:
         run: cargo test -p scratchy-target-metal -p scratchy-target-metal-compiler
           -p scratchy-target-metal-models --tests --features scratchy-models/smollm2-135m --no-fail-fast
 
+      - name: Test tensor forwards (affine, distinct host tensor slots)
+        working-directory: backends/metal
+        run: |
+          set -o pipefail
+          cargo test -p scratchy-target-metal-models --test tensor_forward_affine --test tensor_forward_host_pair --features scratchy-models/affine-pair-tiny,scratchy-models/host-pair-tiny | tee "$RUNNER_TEMP/tensor_forward.log"
+          test "$(grep -cE 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/tensor_forward.log")" -eq 2
+
       # KTIR (Spyre IR) emulator tests: its dialect/interpreter/Metal-backend
       # unit + integration tests (the optimizer's pure-Rust pass tests run in
       # linux-spyre-emu). Both crates' tests were silently rotted (888 compile errors) behind an MTL3->MTL4

@@ -120,18 +120,26 @@ pub(crate) fn compile(
             model,
             program,
             tapes,
+            inferred: variants.inferred,
+            manifest: variants.manifest,
         };
         let glue = contract::emit_per_variant(&variant, variants.manifest, variants.inputs)
             .map_err(error)?;
-        modules.push(quote! { pub mod #name { #glue } });
-        lowered.push(variant);
+        lowered.push((name, glue, variant));
     }
-    let player = emitter.tensor_player(&TensorCx {
-        arch: variants.arch,
-        ops: &ops.into_iter().collect::<Vec<_>>(),
-        variants: &lowered,
-    });
-    Ok(quote! { #player #(#modules)* })
+    let ops = ops.into_iter().collect::<Vec<_>>();
+    for (name, glue, variant) in &lowered {
+        let player = emitter.tensor_player(&TensorCx {
+            arch: variants.arch,
+            ops: &ops,
+            variants: std::slice::from_ref(variant),
+            inputs: variants.inputs,
+        });
+        modules.push(quote! { pub mod #name { #glue #player } });
+    }
+    let facade = emitter.facade();
+    let facade = (!facade.is_empty()).then(|| quote! { use #facade as __gpu; });
+    Ok(quote! { #facade #(#modules)* })
 }
 
 fn lower_workload(

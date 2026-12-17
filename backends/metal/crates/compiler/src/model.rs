@@ -19,6 +19,8 @@ use scratchy_forward_compiler_macro::weight_vocab::WeightAccessor;
 use scratchy_forward_compiler_macro::workload::WorkloadPoint;
 use syn::Ident;
 
+pub(crate) mod tensor_bake;
+
 /// ⭐ A MODEL'S ARENA TYPES, EACH DECLARED ONCE: every extent its buckets' tile outputs are, spelled
 /// at a bucket's rows' parameters, as one marker (`E<n>`); every colour its buckets' colourings
 /// make — a slot and the extents it hosts — as one colour type (`K<n>`); and every colouring as one
@@ -774,6 +776,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         let at = mc3::CanonicalAt {
             stem,
             m,
+            tensor: false,
             buckets: &buckets,
             rows: match layout {
                 BackboneLayout::Decoder => scratchy_subtile::sample_rows::ResultRows::Sampled,

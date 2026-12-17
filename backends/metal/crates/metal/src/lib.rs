@@ -337,6 +337,7 @@ pub mod select_rows;
 // (`MetalAllocator`) and the worker-facing `GpuDevice`. The canonical metal
 // allocator — distinct from `allocator::PooledBufferAllocator` (legacy
 // kernel-buffer pool).
+pub mod compiled_forward;
 pub mod device_metal;
 pub mod layers;
 pub mod weights_metal;

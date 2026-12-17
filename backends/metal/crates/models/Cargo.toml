@@ -41,6 +41,8 @@ scratchy-target-metal-compiler = { path = "../compiler" }
 proc-macro2 = "1"
 
 [dev-dependencies]
+safetensors = { workspace = true }
+tempfile = { workspace = true }
 # bf16 readback in the parity tests and the vision towers' green gates.
 half = { workspace = true }
 objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLAllocation", "MTLBuffer", "MTLDevice", "MTLResource"] }

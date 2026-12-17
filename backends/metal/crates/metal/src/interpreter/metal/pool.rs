@@ -1444,6 +1444,62 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         ) -> Result<(), ForwardError>>(inputs, with_output, None)
     }
 
+    /// Play an exact tensor bucket and read its result while the worker is still checked out.
+    pub(crate) fn forward_tensor<R>(
+        &self,
+        rows: u32,
+        staged: &[Vec<u8>],
+        with_output: impl FnOnce(&Buffer) -> R,
+    ) -> anyhow::Result<R>
+    where
+        W: BakedBuckets,
+    {
+        let bucket: W::Bucket = bucket(&self.bucket_specs, rows)?;
+        anyhow::ensure!(
+            bucket.row().bucket_m == rows,
+            "no exact tensor bucket for {rows} rows"
+        );
+        self.attach_residency();
+        let guard = self.checkout()?;
+        let runtime = &guard.runtime;
+        anyhow::ensure!(
+            staged.len() == runtime.host_tensors.len(),
+            "expected {} staged host inputs, got {}",
+            runtime.host_tensors.len(),
+            staged.len(),
+        );
+        let mut writes = InputWrites::default();
+        for (bytes, tensor) in staged.iter().zip(&runtime.host_tensors) {
+            let (buffer, offset) = tensor.home().binding();
+            anyhow::ensure!(
+                bytes.len() <= tensor.size_bytes(),
+                "host input exceeds its placed slot"
+            );
+            writes.stage_at(&buffer, usize::try_from(offset)?, bytes);
+        }
+        writes.stage(&runtime.cu_seqlens_q, bytes_of(&[0, rows]));
+        writes.stage(&runtime.num_tokens_u32, &rows.to_ne_bytes());
+        self.run_bucket_mtl4_with_tail(
+            &guard.worker,
+            &bucket,
+            1,
+            crate::tape::ids::SampledRowCount(0),
+            ForwardReads::Outputs,
+            None::<
+                fn(
+                    &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+                    &MetalWorker<W>,
+                    &W::Bucket,
+                ) -> _,
+            >,
+            &writes,
+            None,
+        )?;
+        Ok(with_output(
+            &guard.worker.arena[bucket.row().terminal_slot as usize],
+        ))
+    }
+
     /// Same as [`forward`], but takes an optional encoder-tail hook
     /// invoked on the same MTL4 compute encoder as the forward,
     /// AFTER the bucket's dispatches and BEFORE `endEncoding`. Lets
@@ -1736,13 +1792,18 @@ fn encode_input_writes(
         // SAFETY: every range is inside its buffers, checked when it was recorded.
         unsafe {
             match op {
-                InputWrite::Staged { to, at, len } => {
+                InputWrite::Staged {
+                    to,
+                    offset,
+                    at,
+                    len,
+                } => {
                     let staging = staging.expect("staged bytes have a staging buffer");
                     enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
                         staging,
                         base + *at,
                         to,
-                        0,
+                        *offset,
                         *len,
                     );
                 }

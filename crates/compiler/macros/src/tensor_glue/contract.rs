@@ -57,6 +57,9 @@ fn emit_contract(tape: &TensorTape, fields: &[syn::Ident]) -> TokenStream {
     let module = format_ident!("r{}", tape.rows);
     let rows = crate::codegen::unsigned_tokens(u64::from(tape.rows));
     let shapes: Vec<_> = tape.inputs.iter().map(|axes| host_shape(axes)).collect();
+    let input_shapes = (0..fields.len())
+        .map(|i| format_ident!("InputShape{i}"))
+        .collect::<Vec<_>>();
     let slots = 0..fields.len();
     let output = host_shape(&tape.output);
     quote! {
@@ -64,11 +67,12 @@ fn emit_contract(tape: &TensorTape, fields: &[syn::Ident]) -> TokenStream {
             use ::scratchy_forward_compiler::tensor_forward::{HostShape, HostTensor, Slot, TensorInputs};
 
             pub type Rows = #rows;
+            #(pub type #input_shapes = #shapes;)*
             pub struct Inputs {
-                #(pub #fields: HostTensor<#shapes, Slot<super::Carrier, Rows, #slots>>),*
+                #(pub #fields: HostTensor<#input_shapes, Slot<super::Carrier, Rows, #slots>>),*
             }
             impl TensorInputs for Inputs {
-                type Values = (#(HostTensor<#shapes>,)*);
+                type Values = (#(HostTensor<#input_shapes>,)*);
 
                 fn bind(values: Self::Values) -> Self {
                     let (#(#fields,)*) = values;
@@ -79,7 +83,7 @@ fn emit_contract(tape: &TensorTape, fields: &[syn::Ident]) -> TokenStream {
             pub type Workload = ::scratchy_forward_compiler::tensor_forward::Workload<
                 super::Carrier, Rows, Inputs, Output, Rows
             >;
-            pub const INPUT_SHAPES: &[&[usize]] = &[#(<#shapes as HostShape>::EXTENTS),*];
+            pub const INPUT_SHAPES: &[&[usize]] = &[#(<#input_shapes as HostShape>::EXTENTS),*];
         }
     }
 }

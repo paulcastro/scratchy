@@ -1359,6 +1359,10 @@ fn load_file_declared_mode(
     let mut tracked: Vec<PathBuf> = Vec::new();
     apply_overrides_file(dir, &stem, &mut json, &mut tracked)?;
     let spec = load_arch_json(dir)?;
+    let mode = match (mode, spec.inputs.is_empty()) {
+        (ConfigMode::Decoder, false) => ConfigMode::Tensor,
+        _ => mode,
+    };
     model_params_from_json_mode(&json, &stem, config_path, tracked, mode, &spec)
 }
 
