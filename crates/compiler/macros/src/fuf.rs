@@ -235,6 +235,25 @@ impl Fuf {
 }
 
 pub fn unroll(cfg: &Cfg, inferred: &Inferred) -> Result<Fuf, UnrollError> {
+    let u = walk_cfg(cfg, inferred)?;
+    Ok(Fuf { nodes: u.nodes })
+}
+
+pub(crate) fn unroll_return(
+    cfg: &Cfg,
+    inferred: &Inferred,
+    returned: LocalId,
+) -> Result<(Fuf, (TileId, u8)), UnrollError> {
+    let u = walk_cfg(cfg, inferred)?;
+    let output = u
+        .local_to_tile
+        .get(&returned)
+        .copied()
+        .ok_or(UnrollError::MissingLocal { id: returned })?;
+    Ok((Fuf { nodes: u.nodes }, output))
+}
+
+fn walk_cfg<'a>(cfg: &'a Cfg, inferred: &'a Inferred) -> Result<Unroller<'a>, UnrollError> {
     let mut u = Unroller {
         cfg,
         inferred,
@@ -244,7 +263,7 @@ pub fn unroll(cfg: &Cfg, inferred: &Inferred) -> Result<Fuf, UnrollError> {
         nest: (LocalId(0), 0),
     };
     u.walk(cfg.entry)?;
-    Ok(Fuf { nodes: u.nodes })
+    Ok(u)
 }
 
 struct Unroller<'a> {

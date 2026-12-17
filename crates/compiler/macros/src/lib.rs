@@ -69,6 +69,8 @@ mod typed_shapes_tests;
 pub mod weight_bindings;
 pub mod weight_vocab;
 
+mod tensor_config;
+mod tensor_glue;
 mod vision_glue;
 pub mod workload;
 
@@ -537,9 +539,8 @@ pub fn compile_carrier(
         // declared `Params` schema instead of the decoder's flat
         // top-level harvest.
         classified::Prelude::Vision => config::load_dir_vision(models_dir, &spec, scope, emitter),
-        classified::Prelude::Decoder | classified::Prelude::Tensor => {
-            config::load_dir(models_dir, &spec, scope, emitter)
-        }
+        classified::Prelude::Decoder => config::load_dir(models_dir, &spec, scope, emitter),
+        classified::Prelude::Tensor => config::load_dir_tensor(models_dir, &spec, scope, emitter),
     }
     .map_err(|e| {
         // A refusal that belongs to ONE config rides the per-stem arm —
@@ -731,6 +732,14 @@ pub fn compile_carrier(
             tracked_paths.insert(extra.clone());
         }
     }
+    let arch_path = models_dir.join(config::ARCH_JSON);
+    if tensor && arch_path.is_file() {
+        tracked_paths.insert(arch_path);
+    }
+    let weights_path = models_dir.join("weights.json");
+    if tensor && weights_path.is_file() {
+        tracked_paths.insert(weights_path);
+    }
     // Arch-level metadata files: the weights manifest and the
     // quantization preset declaration. They influence compiled
     // output (manifest shapes, synthesized variant set) without
@@ -753,6 +762,22 @@ pub fn compile_carrier(
         let s = p.to_string_lossy().into_owned();
         let lit = syn::LitStr::new(&s, proc_macro2::Span::call_site());
         tracked.push(quote! { const _: &str = include_str!(#lit); });
+    }
+    if tensor {
+        let items = tensor_glue::compile(
+            tensor_glue::Variants {
+                arch: &arch_name,
+                models: &models,
+                inputs: &inputs,
+                input_rows: &input_rows,
+                fallback_rows: &args.workloads,
+                program: &classified,
+                inferred: &inferred,
+                manifest: &manifest,
+            },
+            emitter,
+        )?;
+        return Ok(quote! { #items #(#tracked)* });
     }
 
     // ── Per-model × per-workload pipeline ─────────────────────────
@@ -975,43 +1000,14 @@ pub fn compile_carrier(
             // extern the body reads (a vision tower's `pixels` / `pos_embeds`, an MTP head's
             // `target_hidden`), every downstream `FufInput::Extern` referencing it rewired to
             // read its slot 0. No-op for a body that reads none.
-            if tensor {
-                rows_lowering::materialize_host_rows(&mut model_fuf, &input_rows);
-            } else {
-                rows_lowering::materialize_rows(&mut model_fuf);
-            }
+            rows_lowering::materialize_rows(&mut model_fuf);
 
             // The workload POINTS a tape-scheduled build compiles at: one
             // bucket per (num_tokens, sk_bucket).
-            let workloads = if tensor {
-                let mut bounds = model.bounds.clone();
-                let row_dim = &input_rows[0][0];
-                let requested = args.workloads.iter().copied();
-                let rows = if let Some(rows) = shape::eval_closed_dim(row_dim, &bounds) {
-                    vec![rows]
-                } else {
-                    requested
-                        .map(|n| {
-                            bounds.insert("num_tokens".into(), n);
-                            shape::eval_closed_dim(row_dim, &bounds)
-                                .filter(|&rows| rows == n)
-                                .ok_or_else(|| CarrierError::Config {
-                                    stem: model.source_stem.clone(),
-                                    source: syn::Error::new(
-                                        name_span,
-                                        "the first host input must declare the workload row extent",
-                                    ),
-                                })
-                        })
-                        .collect::<Result<Vec<_>, _>>()?
-                };
-                crate::workload::WorkloadPoints::grid(&rows, &[])
-            } else {
-                crate::workload::WorkloadPoints::grid(
-                    &model_workloads(&args.workloads, model),
-                    &args.sk_buckets,
-                )
-            };
+            let workloads = crate::workload::WorkloadPoints::grid(
+                &model_workloads(&args.workloads, model),
+                &args.sk_buckets,
+            );
 
             eprintln!(
                 "  scratchy · {variant:<30} · {tiles:>4} tiles · tp={tp:<1}",
@@ -1034,45 +1030,6 @@ pub fn compile_carrier(
                 canon_stem,
             });
         }
-    }
-
-    if tensor {
-        let mut names = std::collections::BTreeSet::new();
-        for sm in &solved {
-            for wp in sm.workloads.iter() {
-                let bounds = codegen::bounds_for_wp(sm.model, *wp, sm.tp_world_size);
-                let m = u32::try_from(wp.num_tokens)
-                    .ok()
-                    .and_then(std::num::NonZeroU32::new)
-                    .ok_or_else(|| CarrierError::Config {
-                        stem: sm.model.source_stem.clone(),
-                        source: syn::Error::new(
-                            name_span,
-                            "tensor workload rows must fit in nonzero u32",
-                        ),
-                    })?;
-                let lowered = to_wavefront::lower_tensor_to_wavefront(
-                    &sm.fuf,
-                    sm.inferred,
-                    &bounds,
-                    sm.model,
-                    m.get(),
-                )
-                .map_err(|why| CarrierError::Config {
-                    stem: sm.model.source_stem.clone(),
-                    source: syn::Error::new(name_span, format!("tensor lowering: {why}")),
-                })?;
-                let graph = scratchy_subtile::subtile_ir::lower_region(
-                    &lowered.input,
-                    std::num::NonZeroU32::MAX,
-                );
-                names.extend(graph.nodes.iter().map(|node| node.op.name()));
-            }
-        }
-        return Ok(emitter.tensor_player(&target::TensorCx {
-            arch: &arch_name,
-            ops: &names.into_iter().collect::<Vec<_>>(),
-        }));
     }
 
     // Cross-variant forward-fn dedup. Key each variant by its

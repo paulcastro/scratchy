@@ -73,6 +73,12 @@ struct Role {
     block: Option<[Extent; 2]>,
 }
 
+impl Role {
+    fn checkpoint_name(&self, prefix: &str) -> String {
+        format!("{prefix}.{}", self.suffix)
+    }
+}
+
 fn dtype(number: Number, what: &str, storage: &Storage) -> TokenStream {
     let Some(d) = number.dtype() else {
         panic!(
@@ -318,24 +324,24 @@ fn code_words(storage: &Storage, k: u32) -> u32 {
     k * elem / word
 }
 
-/// Element count of `role` for a weight of `load.rows` rows over `load.k` inputs.
-fn numel(role: &Role, storage: &Storage, load: &Checkpoint) -> u32 {
+/// Stored extents of a role, with any per-head blocks counted as one row axis.
+fn role_shape(role: &Role, storage: &Storage, load: &Checkpoint) -> Vec<u32> {
     let name = role.field.to_string();
     match (role.block, name.as_str()) {
-        (None, "codes") => load.rows * code_words(storage, load.k),
-        (None, _) => load.rows,
+        (None, "codes") => vec![load.rows, code_words(storage, load.k)],
+        (None, _) => vec![load.rows],
         (Some([Extent::Whole(Axis::M), k]), "act_scale") => {
-            blocks(k, Axis::K, load.k, storage, &name)
+            vec![blocks(k, Axis::K, load.k, storage, &name)]
         }
         (Some([m, _]), "act_scale") => panic!(
             "storage `{}`: its stored activation scale is per block {m:?} of the activation's \
              rows, which no checkpoint holds",
             storage.name
         ),
-        (Some([n, k]), _) => {
-            blocks(n, Axis::N, load.rows, storage, &name)
-                * blocks(k, Axis::K, load.k, storage, &name)
-        }
+        (Some([n, k]), _) => vec![
+            blocks(n, Axis::N, load.rows, storage, &name),
+            blocks(k, Axis::K, load.k, storage, &name),
+        ],
     }
 }
 
@@ -420,11 +426,13 @@ pub fn load_expr(load: &StoredLoad, names: Names) -> TokenStream {
         .iter()
         .map(|r| {
             let (f, elem) = (&r.field, &r.elem);
-            let suffix = &r.suffix;
             match parts {
                 [p] => {
-                    let n = Literal::usize_unsuffixed(numel(r, storage, checkpoint) as usize);
-                    let name = name_tokens(names(&format!("{p}.{suffix}")));
+                    let n = role_shape(r, storage, checkpoint)
+                        .into_iter()
+                        .product::<u32>();
+                    let n = Literal::usize_unsuffixed(n as usize);
+                    let name = name_tokens(names(&r.checkpoint_name(p)));
                     quote! {
                         #f: ::scratchy_layers::stored::take(gw, #name, #elem, #n)?
                     }
@@ -442,7 +450,7 @@ pub fn load_expr(load: &StoredLoad, names: Names) -> TokenStream {
                     let rows = Literal::usize_unsuffixed(checkpoint.rows as usize);
                     let names = parts
                         .iter()
-                        .map(|p| name_tokens(names(&format!("{p}.{suffix}"))));
+                        .map(|p| name_tokens(names(&r.checkpoint_name(p))));
                     quote! {
                         #f: ::scratchy_layers::stored::take_rows(
                             gw, [#(#names),*], #elem, #rows, [#(#row),*],
@@ -453,6 +461,39 @@ pub fn load_expr(load: &StoredLoad, names: Names) -> TokenStream {
         })
         .collect::<Vec<_>>();
     quote!(::anyhow::Ok(__stored::#name { #(#fields,)* }))
+}
+
+/// The same checkpoint roles read by [`load_expr`], before a stacked weight is
+/// flattened into rows by the loader.
+pub(crate) fn checkpoint_shapes(
+    load: &StoredLoad,
+    heads: Option<u32>,
+) -> Result<Vec<(String, Vec<usize>)>, String> {
+    let StoredSource::Checkpoint(checkpoint) = &load.source else {
+        return Err("UnsupportedTensorCheckpointLayout: tied weight".into());
+    };
+    let [prefix] = checkpoint.prefixes.as_slice() else {
+        return Err("UnsupportedTensorCheckpointLayout: concatenated weight".into());
+    };
+    roles(&load.storage, checkpoint.bias)
+        .iter()
+        .map(|role| {
+            let name = role.checkpoint_name(prefix);
+            let shape = role_shape(role, &load.storage, checkpoint);
+            let shape = match (heads, shape.as_slice()) {
+                (Some(heads), [rows, cols]) if rows.is_multiple_of(heads) => {
+                    vec![heads, rows / heads, *cols]
+                }
+                (Some(_), [_, _]) => {
+                    return Err(format!(
+                        "UnsupportedTensorCheckpointLayout: `{name}` rows do not tile its heads"
+                    ));
+                }
+                _ => shape,
+            };
+            Ok((name, shape.into_iter().map(|dim| dim as usize).collect()))
+        })
+        .collect()
 }
 
 /// What a stored field family is held as.

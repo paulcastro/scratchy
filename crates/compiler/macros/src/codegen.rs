@@ -733,6 +733,56 @@ fn plan_field_load(
     }
 }
 
+/// A tensor workload's field load, with its exact checkpoint extents before any
+/// per-head blocks are flattened by the shared loader.
+pub(crate) struct TensorFieldLoad {
+    plan: FieldLoad,
+    heads: Option<u32>,
+}
+
+impl TensorFieldLoad {
+    pub(crate) fn new(
+        accessor: &WeightAccessor,
+        program: &Program,
+        fuf: &Fuf,
+        model: &ModelParams,
+        manifest: &crate::weights_manifest::WeightsManifest,
+    ) -> Result<Self, String> {
+        let path = program.weights.path(accessor.source_weights[0].0);
+        let name = path.join(".");
+        let dims = manifest
+            .lookup(path)
+            .ok_or_else(|| format!("UnsupportedTensorWeight: `{name}` has no declared shape"))?;
+        let shape = crate::tensor_config::concrete_shape(&name, dims, &model.bounds)?;
+        let heads = match shape.as_slice() {
+            [heads, _, _] => Some(*heads as u32),
+            _ => None,
+        };
+        let plan = plan_field_load(accessor, program, fuf, model, manifest);
+        Ok(Self { plan, heads })
+    }
+
+    pub(crate) fn checkpoint_shapes(self) -> Result<Vec<(String, Vec<usize>)>, String> {
+        match self.plan {
+            FieldLoad::Stored(load) => crate::stored::checkpoint_shapes(&load, self.heads),
+            FieldLoad::Norm(crate::stored::NormLoad {
+                form: crate::stored::NormForm::Rms,
+                gain,
+                len,
+                ..
+            }) => Ok(vec![(gain, vec![len as usize])]),
+            _ => {
+                Err("UnsupportedTensorWeight: no exact checkpoint shape for this load role".into())
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn emit_load(&self, name: &Ident) -> TokenStream {
+        emit_unindexed_let(name, &self.plan)
+    }
+}
+
 /// A norm's load: its `gain` tensor (and its form's), each of the extent the weights manifest
 /// states for its weight, and its eps. `rms_norm_eps` reads a LayerNorm's too: its chain takes
 /// `layer_norm_eps` (CommandR), `norm_eps` (ModernBERT) and `vision_norm_eps` (Qwen2-VL,

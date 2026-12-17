@@ -427,6 +427,7 @@ pub fn from_tape(
     // rather than being re-derived, so this stays one walk every target gets one answer from.
     abi: WeightAbi,
 ) -> Result<TapeWeights, String> {
+    let tensor = program.prelude == crate::classified::Prelude::Tensor;
     // Keyed by the emitted field name so a repeat binding cannot mint a second
     // field for one tensor.
     let mut by_field: std::collections::BTreeMap<String, WeightAccessor> = Default::default();
@@ -499,6 +500,16 @@ pub fn from_tape(
             }
             let name = families.field_name(id, index);
             let owned = field_type(&kind, &families.base(id.0, index))?;
+            if tensor
+                && let Some(existing) = by_field.get(&name.to_string())
+                && (existing.kind != kind
+                    || existing.leaf != leaf
+                    || existing.source_weights != [(id, index)])
+            {
+                return Err(format!(
+                    "UnsupportedTensorWeight: conflicting load roles for `{name}`"
+                ));
+            }
             kind_of_field.insert(name.to_string(), kind.clone());
             by_field
                 .entry(name.to_string())
@@ -525,7 +536,7 @@ pub fn from_tape(
     // `embed_tokens` field that was never declared.
     let embed =
         (program.weights.ids()).find(|id| program.weights.path(*id).join("_").contains("embed"));
-    if let Some(id) = embed {
+    if !tensor && let Some(id) = embed {
         let kind = WeightKind::Embedding;
         let name = families.field_name(id, None);
         let owned = field_type(&kind, &families.base(id.0, None))?;

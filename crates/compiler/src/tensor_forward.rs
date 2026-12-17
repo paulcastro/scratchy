@@ -5,6 +5,20 @@ pub use scratchy_tensors::typed::{
     HostShape, HostTensor, S1, S2, S3, S4, S5, Slot, TensorWorkload, Workload,
 };
 
+/// Finds the baked workload whose input shapes match in parameter and axis order.
+///
+/// # Errors
+///
+/// Returns the requested and declared shapes if no workload matches.
+pub fn admit_workload(workloads: &[&[&[usize]]], shapes: &[&[usize]]) -> anyhow::Result<usize> {
+    workloads
+        .iter()
+        .position(|declared| *declared == shapes)
+        .ok_or_else(|| {
+            anyhow::anyhow!("undeclared tensor shapes {shapes:?}; declared {workloads:?}")
+        })
+}
+
 /// Executes one compiled workload using its declared input and output types.
 pub trait TypedTensorForward<W: TensorWorkload> {
     /// Runs the baked workload on the supplied inputs.

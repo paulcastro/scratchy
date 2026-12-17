@@ -132,6 +132,24 @@ pub struct TensorCx<'a> {
     pub arch: &'a str,
     /// Sorted, unique registry names from the lowered graph.
     pub ops: &'a [&'static str],
+    pub variants: &'a [TensorVariant<'a>],
+}
+
+/// One canonical tensor variant, with a lowered tape input per exact workload.
+pub struct TensorVariant<'a> {
+    pub model: &'a ModelParams,
+    pub program: Program,
+    pub tapes: Vec<TensorTape>,
+}
+
+/// The shared compiler output for one tensor workload, in the order `admit` indexes.
+pub struct TensorTape {
+    pub rows: u32,
+    pub inputs: Vec<Vec<usize>>,
+    pub output: Vec<usize>,
+    pub bounds: BTreeMap<String, u64>,
+    pub fuf: Fuf,
+    pub lowered: crate::to_wavefront::LoweredDecode,
 }
 
 /// ⭐ HOW A TARGET STORES A MODEL'S KV CACHE — its choice of the shared KV codec fact

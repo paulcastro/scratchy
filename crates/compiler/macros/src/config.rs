@@ -435,6 +435,10 @@ pub enum ConfigError {
         path: PathBuf,
         reason: String,
     },
+    TensorWorkloads {
+        path: PathBuf,
+        reason: String,
+    },
     /// A per-layer block schedule (`hybrid_override_pattern` /
     /// `layers_block_type` / `layer_types`) that names an unknown block
     /// or disagrees with `num_hidden_layers`.
@@ -493,6 +497,9 @@ impl std::fmt::Display for ConfigError {
             }
             Self::ArchJson { path, reason } => {
                 write!(f, "arch declaration {}: {reason}", path.display())
+            }
+            Self::TensorWorkloads { path, reason } => {
+                write!(f, "tensor workloads in {}: {reason}", path.display())
             }
             Self::LayerPattern { path, reason } => {
                 write!(f, "layer schedule in {}: {reason}", path.display())
@@ -569,6 +576,15 @@ pub fn load_dir_vision(
     target: &dyn crate::target::TargetEmitter,
 ) -> Result<Vec<ModelParams>, ConfigError> {
     load_dir_mode(dir, ConfigMode::Vision, spec, scope, target)
+}
+
+pub(crate) fn load_dir_tensor(
+    dir: &Path,
+    spec: &crate::arch_spec::DeclaredArchSpec,
+    scope: &Scope,
+    target: &dyn crate::target::TargetEmitter,
+) -> Result<Vec<ModelParams>, ConfigError> {
+    load_dir_mode(dir, ConfigMode::Tensor, spec, scope, target)
 }
 
 /// Process-wide count of models actually forward-expanded (dense bases +
@@ -806,6 +822,7 @@ impl Scope {
 enum ConfigMode {
     Decoder,
     Vision,
+    Tensor,
 }
 
 static STEM_LOG_INIT: std::sync::Once = std::sync::Once::new();
@@ -1587,6 +1604,14 @@ fn model_params_from_json_mode(
         ConfigMode::Vision => {
             vision_params_from_json(json, source_stem, source_path, extra_tracked_paths, spec)
         }
+        ConfigMode::Tensor => flat_model_params(
+            json,
+            source_stem,
+            source_path,
+            extra_tracked_paths,
+            spec,
+            true,
+        ),
     }
 }
 
@@ -1853,6 +1878,24 @@ fn model_params_from_json(
     extra_tracked_paths: Vec<PathBuf>,
     spec: &crate::arch_spec::DeclaredArchSpec,
 ) -> Result<ModelParams, ConfigError> {
+    flat_model_params(
+        json,
+        source_stem,
+        source_path,
+        extra_tracked_paths,
+        spec,
+        false,
+    )
+}
+
+fn flat_model_params(
+    json: &serde_json::Value,
+    source_stem: &str,
+    source_path: &Path,
+    extra_tracked_paths: Vec<PathBuf>,
+    spec: &crate::arch_spec::DeclaredArchSpec,
+    tensor: bool,
+) -> Result<ModelParams, ConfigError> {
     let json = &normalize_hf_config(json, &spec.config_aliases);
     let name = parse_name(source_stem, source_path)?;
     let mut bounds = extract_bounds(json);
@@ -1942,11 +1985,42 @@ fn model_params_from_json(
     let rope_scaling = extract_rope_scaling(json);
     let rope_scaling_hash = json.get("rope_scaling").map(hash_json_value);
     let mrope_section = extract_mrope_section(json);
-    let arch = resolve_arch_spec(spec, json, source_stem);
+    let mut arch = resolve_arch_spec(spec, json, source_stem);
     let expert_activation = ExpertActivation::of(json);
 
     derived.extend(apply_generic_bound_defaults(&mut bounds));
-    let text = TextGeometry::of(&bounds, &scalars, source_path)?;
+    let text = if tensor {
+        if arch.decoder_root.is_none() && arch.decoder_prefix.is_none() {
+            arch.decoder_prefix = Some(String::new());
+        }
+        let workload_error = |reason| ConfigError::TensorWorkloads {
+            path: source_path.to_path_buf(),
+            reason,
+        };
+        if let Some(value) = json.get("workloads") {
+            arch.tensor_workloads =
+                Some(crate::tensor_config::Workloads::parse(value).map_err(workload_error)?);
+        }
+        if let Some(workloads) = &arch.tensor_workloads {
+            for binding in workloads.0.values() {
+                let bound = binding.bounds(&bounds).map_err(workload_error)?;
+                for (name, shape) in &arch.inputs {
+                    crate::tensor_config::concrete_shape(name, shape, &bound)
+                        .map_err(workload_error)?;
+                }
+            }
+        }
+        // ModelParams still carries text geometry for the legacy paths. Tensor lowering
+        // has neither attention facts nor a text pool and never reads these fields.
+        TextGeometry {
+            layers: LayerCount(std::num::NonZeroU32::MIN),
+            head_dim: HeadDim(std::num::NonZeroU32::MIN),
+            rope_theta: const { RopeTheta::try_new(1.0).unwrap() },
+            rope_local: None,
+        }
+    } else {
+        TextGeometry::of(&bounds, &scalars, source_path)?
+    };
 
     Ok(ModelParams {
         name,
@@ -2339,7 +2413,8 @@ pub(crate) fn load_arch_json_for(
     // surface was careful about, kept here.
     // Discovery scans also read these declarations before a carrier is selected.
     // Consult the sibling DSL only if there is a tensor-only key to admit.
-    let has_tensor_inputs = json.get("inputs").is_some()
+    let tensor_keys = ["inputs", "workloads"];
+    let tensor = tensor_keys.iter().any(|key| json.get(key).is_some())
         && kind.or_else(|| {
             let arch = dir.file_name()?.to_str()?;
             let dsl = dir
@@ -2350,9 +2425,17 @@ pub(crate) fn load_arch_json_for(
             let source = fs::read_to_string(dsl).ok()?;
             parse_python_file(&source).ok().map(|carrier| carrier.kind)
         }) == Some(CarrierKind::Tensor);
-    reject_unknown_keys(&path, &json, has_tensor_inputs)?;
-    if has_tensor_inputs {
-        spec.inputs = crate::hf_config::declared_inputs(&json)
+    reject_unknown_keys(&path, &json, if tensor { &tensor_keys } else { &[] })?;
+    if tensor {
+        spec.inputs =
+            crate::hf_config::declared_inputs(&json).map_err(|reason| ConfigError::ArchJson {
+                path: path.clone(),
+                reason,
+            })?;
+        spec.tensor_workloads = json
+            .get("workloads")
+            .map(crate::tensor_config::Workloads::parse)
+            .transpose()
             .map_err(|reason| ConfigError::ArchJson { path, reason })?;
     }
     Ok(spec)
@@ -2403,7 +2486,7 @@ const ARCH_JSON_KEYS: &[&str] = &[
 fn reject_unknown_keys(
     path: &Path,
     json: &serde_json::Value,
-    has_tensor_inputs: bool,
+    tensor_keys: &[&str],
 ) -> Result<(), ConfigError> {
     let Some(obj) = json.as_object() else {
         return Err(ConfigError::ArchJson {
@@ -2416,7 +2499,7 @@ fn reject_unknown_keys(
         // `.overrides.json` files; keep it valid here too.
         if k == "_comment"
             || ARCH_JSON_KEYS.contains(&k.as_str())
-            || (has_tensor_inputs && k == "inputs")
+            || tensor_keys.contains(&k.as_str())
         {
             continue;
         }
@@ -3072,6 +3155,42 @@ fn stem_to_ident(stem: &str) -> Result<String, &'static str> {
 mod tests {
     use super::*;
     use crate::target::Shared;
+
+    #[test]
+    fn legacy_carriers_reject_arch_workloads_as_unknown() {
+        use crate::parse_python::CarrierKind;
+        let root =
+            std::env::temp_dir().join(format!("scratchy-arch-workloads-{}", std::process::id()));
+        let dir = root.join("configs/probe");
+        let dsl = root.join("dsl");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&dsl).unwrap();
+        let path = dir.join(ARCH_JSON);
+        fs::write(&path, r#"{"workloads":[[16,32,32,16]]}"#).unwrap();
+        let expected = format!(
+            "arch declaration {}: unknown key `workloads` (known: {})",
+            path.display(),
+            ARCH_JSON_KEYS.join(", ")
+        );
+        for (tag, kind) in [
+            ("forward", CarrierKind::Decoder),
+            ("vision_forward", CarrierKind::Vision),
+        ] {
+            fs::write(
+                dsl.join("probe.py"),
+                format!("@{tag}\ndef probe():\n    out = quick_gelu(pixels)\n    return out\n"),
+            )
+            .unwrap();
+            assert_eq!(
+                load_arch_json_for(&dir, Some(kind))
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
+            assert_eq!(load_arch_json(&dir).unwrap_err().to_string(), expected);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn arch_inputs_are_tensor_only() {

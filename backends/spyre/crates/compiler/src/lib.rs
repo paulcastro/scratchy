@@ -396,9 +396,17 @@ mod tests {
         fs::remove_dir_all(&root).expect("remove probe directory");
         let mut rendered = String::new();
         render_tokens(compiled.expect("shared tensor lowering"), &mut rendered);
-        let mut tokens = rendered.split_whitespace();
-        assert_eq!(tokens.next(), Some("compile_error"), "{rendered}");
-        assert_eq!(tokens.next(), Some("!"), "{rendered}");
+        let mut refusals = rendered.split("compile_error ! (");
+        let rendered = refusals
+            .nth(1)
+            .expect("missing Spyre compile_error! refusal");
+        assert!(
+            refusals.next().is_none(),
+            "multiple compile_error! invocations"
+        );
+        let (rendered, _) = rendered
+            .split_once("\n)")
+            .expect("closed compile_error! invocation");
         assert!(
             rendered.contains("spyre has no tensor-forward player: probe_carrier"),
             "{rendered}"

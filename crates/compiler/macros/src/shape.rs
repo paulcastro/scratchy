@@ -88,10 +88,10 @@ pub fn eval_closed_dim(d: &Dim, bounds: &std::collections::BTreeMap<String, u64>
         Dim::Bound(name) => bounds.get(name).copied(),
         Dim::Mul(factors) => factors
             .iter()
-            .try_fold(1u64, |acc, f| eval_closed_dim(f, bounds).map(|v| acc * v)),
+            .try_fold(1u64, |acc, f| acc.checked_mul(eval_closed_dim(f, bounds)?)),
         Dim::Add(terms) => terms
             .iter()
-            .try_fold(0u64, |acc, t| eval_closed_dim(t, bounds).map(|v| acc + v)),
+            .try_fold(0u64, |acc, t| acc.checked_add(eval_closed_dim(t, bounds)?)),
         Dim::CeilDiv(num, den) => {
             let n = eval_closed_dim(num, bounds)?;
             let d = eval_closed_dim(den, bounds)?;

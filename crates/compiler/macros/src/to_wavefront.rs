@@ -891,7 +891,7 @@ pub fn lower_decode_to_wavefront(
     experts: ExpertBanks,
 ) -> Result<LoweredDecode, BridgeError> {
     lower_to_wavefront(
-        fuf,
+        (fuf, None),
         inferred,
         bounds,
         (model.params, model.facts.attention()),
@@ -904,13 +904,16 @@ pub fn lower_decode_to_wavefront(
 /// Tensor carriers have no decoder attention or resident KV geometry.
 pub(crate) fn lower_tensor_to_wavefront(
     fuf: &Fuf,
+    returned: (TileId, u8),
     inferred: &Inferred,
     bounds: &BTreeMap<String, u64>,
     model: &ModelParams,
     num_tokens: u32,
-) -> Result<LoweredDecode, BridgeError> {
+    program: &crate::classified::Program,
+) -> Result<LoweredDecode, TensorLoweringError> {
+    validate_tensor_ops(fuf, returned, program)?;
     lower_to_wavefront(
-        fuf,
+        (fuf, Some(returned)),
         inferred,
         bounds,
         (model, None),
@@ -918,10 +921,157 @@ pub(crate) fn lower_tensor_to_wavefront(
         num_tokens,
         ExpertBanks::Lower,
     )
+    .map_err(TensorLoweringError::Wavefront)
+}
+
+#[derive(Debug)]
+pub(crate) enum TensorLoweringError {
+    Wavefront(BridgeError),
+    UnsupportedOp {
+        tile: TileId,
+        op: OpKind,
+    },
+    UnsupportedOutputSlot {
+        tile: TileId,
+        op: OpKind,
+        slot: u8,
+    },
+    WeightRole {
+        tile: TileId,
+        op: OpKind,
+        detail: &'static str,
+    },
+}
+
+impl std::fmt::Display for TensorLoweringError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Wavefront(e) => write!(f, "{e}"),
+            Self::UnsupportedOp { tile, op } => {
+                write!(f, "UnsupportedTensorOp: tile {} op {op:?}", tile.0)
+            }
+            Self::UnsupportedOutputSlot { tile, op, slot } => write!(
+                f,
+                "UnsupportedTensorOutputSlot: tile {} {op:?} output slot {slot}",
+                tile.0
+            ),
+            Self::WeightRole { tile, op, detail } => write!(
+                f,
+                "UnsupportedTensorWeight: tile {} {op:?}: {detail}",
+                tile.0
+            ),
+        }
+    }
+}
+
+fn validate_tensor_ops(
+    fuf: &Fuf,
+    returned: (TileId, u8),
+    program: &crate::classified::Program,
+) -> Result<(), TensorLoweringError> {
+    let check_slot = |tile, slot| {
+        let op = fuf.get(tile).op;
+        if op == OpKind::GateSplit && slot != 0 {
+            // Both slots lower to the same op index; `InputRef::Op` and the graph's
+            // result index do not encode its secondary buffer.
+            return Err(TensorLoweringError::UnsupportedOutputSlot { tile, op, slot });
+        }
+        Ok(())
+    };
+    check_slot(returned.0, returned.1)?;
+    for node in &fuf.nodes {
+        use OpKind::*;
+        let op = node.op;
+        let tile = node.id;
+        let weight_error = |detail| TensorLoweringError::WeightRole { tile, op, detail };
+        match op {
+            Gemm | HeadMatmul | RmsNorm | ScalarWeightMul | BiasAdd | Add | Sub | Mean | Mul
+            | Reshape | RmsNormUnit | Silu | Gelu | QuickGelu | GeluErf | Relu2 | TanhSoftCap
+            | GateSplit | GateApply | GateScale | Concat | Split | LoadRows(_) => {}
+            _ => return Err(TensorLoweringError::UnsupportedOp { tile, op }),
+        }
+        for (operand, input) in node.inputs.iter().enumerate() {
+            match input {
+                FufInput::Tile { id, slot } => check_slot(*id, *slot)?,
+                FufInput::Weight { .. }
+                    if !matches!(
+                        (op, operand),
+                        (Gemm | HeadMatmul | RmsNorm | ScalarWeightMul | BiasAdd, 1) | (Add, _)
+                    ) =>
+                {
+                    return Err(weight_error("no checkpoint load role for this operand"));
+                }
+                _ => {}
+            }
+        }
+        if op == BiasAdd {
+            // The shared loader owns a bias as a role of its GEMM, not as an
+            // independent field. Verify the operand actually denotes that role.
+            let [
+                FufInput::Tile { id, slot: 0 },
+                FufInput::Weight {
+                    id: bias, index, ..
+                },
+            ] = node.inputs.as_slice()
+            else {
+                return Err(weight_error("bias_add must read its GEMM's declared bias"));
+            };
+            let source = fuf.get(*id);
+            let Some(FufInput::Weight {
+                id: matrix,
+                index: layer,
+                ..
+            }) = source.inputs.get(1)
+            else {
+                return Err(weight_error("bias_add must read its GEMM's declared bias"));
+            };
+            let path = program.weights.path(*matrix);
+            let bias_path = program.weights.path(*bias);
+            if source.op != Gemm
+                || index != layer
+                || !bias_path
+                    .split_last()
+                    .is_some_and(|(leaf, parent)| leaf == "bias" && parent == path)
+            {
+                return Err(weight_error("bias_add must read its GEMM's declared bias"));
+            }
+        }
+        if op == Add
+            && node
+                .inputs
+                .iter()
+                .any(|input| matches!(input, FufInput::Weight { .. } | FufInput::Scalar(_)))
+        {
+            let folded_gain = matches!(
+                node.inputs.as_slice(),
+                [FufInput::Weight { .. }, FufInput::Scalar(_)]
+                    | [FufInput::Scalar(_), FufInput::Weight { .. }]
+            );
+            let mut read_as_gain = false;
+            for consumer in &fuf.nodes {
+                for (operand, input) in consumer.inputs.iter().enumerate() {
+                    if matches!(input, FufInput::Tile { id, .. } if *id == tile) {
+                        if consumer.op != RmsNorm || operand != 1 {
+                            return Err(weight_error(
+                                "scalar add is only lowered as an RMSNorm gain",
+                            ));
+                        }
+                        read_as_gain = true;
+                    }
+                }
+            }
+            if !folded_gain || !read_as_gain || returned.0 == tile {
+                return Err(weight_error(
+                    "scalar add must fold a checkpoint RMSNorm gain",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn lower_to_wavefront(
-    fuf: &Fuf,
+    (fuf, returned): (&Fuf, Option<(TileId, u8)>),
     inferred: &Inferred,
     bounds: &BTreeMap<String, u64>,
     (model, attention): (&ModelParams, Option<Attention>),
@@ -2491,7 +2641,14 @@ fn lower_to_wavefront(
         }
     }
 
-    let result = result.ok_or(BridgeError::NoResult)?;
+    let result = match returned {
+        Some((tile, slot)) => match bx.produced.get(&(tile.0, slot)) {
+            Some(Producer::Op(op)) => Some(*op),
+            Some(Producer::Ext(_)) | None => None,
+        },
+        None => result,
+    }
+    .ok_or(BridgeError::NoResult)?;
     debug_assert_eq!(bx.sources.len(), bx.bindings.len());
     // Invert the producer map into per-op tile provenance. An op can
     // appear under several (tile, slot) keys — its own tile AND alias
