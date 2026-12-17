@@ -1335,6 +1335,8 @@ pub enum RuntimeBindingKind {
     KvScalesV {
         layer: LayerId,
     },
+    /// Host-staged tensor at its carrier input index.
+    HostTensor(u32),
 }
 
 pub fn baked<T>(v: Vec<T>) -> &'static [T] {
@@ -2204,6 +2206,7 @@ impl RuntimeBindingKind {
             | Self::Pixels
             | Self::VisionPosEmbeds
             | Self::TargetHidden
+            | Self::HostTensor(_)
             | Self::MmEmbeds
             | Self::MmDstRows
             | Self::MropeCosSin
@@ -2893,6 +2896,10 @@ pub enum Lacked {
 /// match over `MetalStep` is exhaustive), so these are malformed tapes.
 #[derive(Debug)]
 pub enum LoweringError {
+    /// A declared input was sent through the legacy, bucket-scaled step.
+    HostTensorNeedsLoadHostRows,
+    /// A fixed copy's element count cannot be represented by its kernel ABI.
+    HostRowsTooLarge { rows: u32, width: u32 },
     /// A step reads a group of facts its model lacks: the tape and the model's facts disagree
     /// about what the model is.
     ModelLacks(Lacked),
@@ -2974,6 +2981,13 @@ pub enum RungScratch {
 impl std::fmt::Display for LoweringError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::HostTensorNeedsLoadHostRows => {
+                write!(f, "host tensors stage through LoadHostRows")
+            }
+            Self::HostRowsTooLarge { rows, width } => write!(
+                f,
+                "{rows} host rows of width {width} exceed the copy kernel's element count"
+            ),
             Self::MlaMergeOverflow { latent, budget } => write!(
                 f,
                 "an MLA attention's merge holds a simdgroup's {latent} latent lanes as f32 \

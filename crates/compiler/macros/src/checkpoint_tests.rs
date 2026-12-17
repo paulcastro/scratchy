@@ -166,7 +166,7 @@ fn fixtures() -> Vec<Checked> {
             let parsed = crate::parse_python::parse_python_file(&source).unwrap();
             let mut program = crate::classify::carrier_program(&parsed).unwrap();
             // As the bake lowers it for this model (`compile_carrier`).
-            if !parsed.vision {
+            if parsed.kind != crate::parse_python::CarrierKind::Vision {
                 program.decoder_safetensors_prefix = model.arch.decoder_prefix.clone();
             }
             program.weight_leaf_renames = model.arch.weight_leaf_renames.clone();
@@ -538,7 +538,8 @@ fn every_model(carrier: &str) -> Vec<ModelParams> {
         let source = std::fs::read_to_string(arch_dir().join(format!("dsl/{carrier}.py"))).unwrap();
         let vision = crate::parse_python::parse_python_file(&source)
             .unwrap()
-            .vision;
+            .kind
+            == crate::parse_python::CarrierKind::Vision;
         // Load-or-refuse: a config stating a per-module storage map
         // refuses under a backend that can't lower it (asserted by name inside
         // the helper) and is skipped; a loadable config always loads.
@@ -599,7 +600,7 @@ fn every_weights_json_entry_has_a_checkpoint() {
         let mut reached = std::collections::HashSet::new();
         for model in every_model(&carrier) {
             let mut prog = program.clone();
-            if !parsed.vision {
+            if parsed.kind != crate::parse_python::CarrierKind::Vision {
                 prog.decoder_safetensors_prefix = model.arch.decoder_prefix.clone();
             }
             reached.extend(read_by(&parsed.arch_name, &prog, &model).0);

@@ -147,5 +147,11 @@ pub fn carrier_facts(
         gated,
         exprs,
         bundles,
+        inputs: if program.prelude == crate::classified::Prelude::Tensor && arch_json.exists() {
+            hf_config::declared_inputs(&read(&arch_json))
+                .unwrap_or_else(|why| panic!("carrier facts: {}: {why}", arch_json.display()))
+        } else {
+            Default::default()
+        },
     }
 }

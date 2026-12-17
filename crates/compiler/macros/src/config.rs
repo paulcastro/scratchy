@@ -2193,6 +2193,15 @@ fn extract_vision_patch_embed_flatten(json: &serde_json::Value) -> Option<Vision
 /// derivable from its config.json declares nothing, and its DSL file
 /// stays a bare `#[forward] fn`.
 pub fn load_arch_json(dir: &Path) -> Result<crate::arch_spec::DeclaredArchSpec, ConfigError> {
+    load_arch_json_for(dir, None)
+}
+
+pub(crate) fn load_arch_json_for(
+    dir: &Path,
+    kind: Option<crate::parse_python::CarrierKind>,
+) -> Result<crate::arch_spec::DeclaredArchSpec, ConfigError> {
+    use crate::parse_python::{CarrierKind, parse_python_file};
+
     let path = dir.join(ARCH_JSON);
     let mut spec = crate::arch_spec::DeclaredArchSpec::default();
     let Ok(text) = fs::read_to_string(&path) else {
@@ -2328,7 +2337,24 @@ pub fn load_arch_json(dir: &Path) -> Result<crate::arch_spec::DeclaredArchSpec, 
 
     // Typos must not silently no-op — the failure mode the token
     // surface was careful about, kept here.
-    reject_unknown_keys(&path, &json)?;
+    // Discovery scans also read these declarations before a carrier is selected.
+    // Consult the sibling DSL only if there is a tensor-only key to admit.
+    let has_tensor_inputs = json.get("inputs").is_some()
+        && kind.or_else(|| {
+            let arch = dir.file_name()?.to_str()?;
+            let dsl = dir
+                .parent()?
+                .parent()?
+                .join("dsl")
+                .join(format!("{arch}.py"));
+            let source = fs::read_to_string(dsl).ok()?;
+            parse_python_file(&source).ok().map(|carrier| carrier.kind)
+        }) == Some(CarrierKind::Tensor);
+    reject_unknown_keys(&path, &json, has_tensor_inputs)?;
+    if has_tensor_inputs {
+        spec.inputs = crate::hf_config::declared_inputs(&json)
+            .map_err(|reason| ConfigError::ArchJson { path, reason })?;
+    }
     Ok(spec)
 }
 
@@ -2344,8 +2370,7 @@ struct HeadFacts {
     capture_layers: Option<Vec<u64>>,
 }
 
-/// Every key `load_arch_json` understands. Anything else in an
-/// `arch.json` is a typo or a stale key, and is rejected.
+/// Keys understood by every carrier's `arch.json`.
 const ARCH_JSON_KEYS: &[&str] = &[
     "vision_safetensors_layout",
     "vision_d_model_fingerprint",
@@ -2375,7 +2400,11 @@ const ARCH_JSON_KEYS: &[&str] = &[
     "params",
 ];
 
-fn reject_unknown_keys(path: &Path, json: &serde_json::Value) -> Result<(), ConfigError> {
+fn reject_unknown_keys(
+    path: &Path,
+    json: &serde_json::Value,
+    has_tensor_inputs: bool,
+) -> Result<(), ConfigError> {
     let Some(obj) = json.as_object() else {
         return Err(ConfigError::ArchJson {
             path: path.to_path_buf(),
@@ -2385,7 +2414,10 @@ fn reject_unknown_keys(path: &Path, json: &serde_json::Value) -> Result<(), Conf
     for k in obj.keys() {
         // `_comment` is the established escape hatch in the existing
         // `.overrides.json` files; keep it valid here too.
-        if k == "_comment" || ARCH_JSON_KEYS.contains(&k.as_str()) {
+        if k == "_comment"
+            || ARCH_JSON_KEYS.contains(&k.as_str())
+            || (has_tensor_inputs && k == "inputs")
+        {
             continue;
         }
         return Err(ConfigError::ArchJson {
@@ -3040,6 +3072,66 @@ fn stem_to_ident(stem: &str) -> Result<String, &'static str> {
 mod tests {
     use super::*;
     use crate::target::Shared;
+
+    #[test]
+    fn arch_inputs_are_tensor_only() {
+        use crate::parse_python::parse_python_file;
+
+        let root =
+            std::env::temp_dir().join(format!("scratchy-arch-inputs-{}", std::process::id()));
+        let dir = root.join("configs/probe");
+        let dsl = root.join("dsl");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&dsl).unwrap();
+        let path = dir.join(ARCH_JSON);
+        let known = concat!(
+            "vision_safetensors_layout, vision_d_model_fingerprint, vision_patch_embed_flatten, ",
+            "vision_pos_embed_key, vision_rope_style, vision_pos_emb_interp, vision_norm_eps, ",
+            "decoder_safetensors_prefix, decoder_safetensors_root, hf_architectures, ",
+            "drafter_repo_infix, head_targets, published_as, checkpoint_of, checkpoint_prefix, ",
+            "reads_target_kv, borrows, target_capture_layers, top_level_weights, scale_dtype, ",
+            "tie_default, bound_defaults, scalar_defaults, config_aliases, weight_leaf_renames, params"
+        );
+        let expected = format!(
+            "arch declaration {}: unknown key `inputs` (known: {known})",
+            path.display()
+        );
+        for source in [
+            "@forward\ndef probe():\n    out = quick_gelu(target_hidden)\n    return out\n",
+            "@vision_forward\ndef probe():\n    out = quick_gelu(pixels)\n    return out\n",
+        ] {
+            fs::write(dsl.join("probe.py"), source).unwrap();
+            for inputs in [r#"{"a":[7,64]}"#, "{}", "null"] {
+                fs::write(&path, format!(r#"{{"inputs":{inputs}}}"#)).unwrap();
+                let carrier = parse_python_file(source).unwrap();
+                let refusal = crate::compile_carrier(carrier, &dir, None, &Scope::all(), &Shared)
+                    .expect_err("legacy carrier must refuse inputs");
+                let crate::CarrierError::Arch(error) = refusal else {
+                    panic!("expected arch declaration error");
+                };
+                assert_eq!(
+                    error.to_string(),
+                    format!("models_dir `{}`: {expected}", dir.display())
+                );
+                assert_eq!(load_arch_json(&dir).unwrap_err().to_string(), expected);
+            }
+        }
+
+        let source = "@tensor_forward\ndef probe(a):\n    out = quick_gelu(a)\n    return out\n";
+        fs::write(dsl.join("probe.py"), source).unwrap();
+        fs::write(&path, r#"{"inputs":{"a":[7,64]}}"#).unwrap();
+        let carrier = parse_python_file(source).unwrap();
+        for spec in [
+            load_arch_json_for(&dir, Some(carrier.kind)).unwrap(),
+            load_arch_json(&dir).unwrap(),
+        ] {
+            assert_eq!(
+                spec.inputs["a"],
+                [crate::dim::Dim::Lit(7), crate::dim::Dim::Lit(64)]
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     /// Absolute path to `crates/models/arch/<arch>/configs/` from
     /// this crate's manifest dir, for tests that load real configs.

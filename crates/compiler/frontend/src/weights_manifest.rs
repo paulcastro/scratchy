@@ -326,7 +326,7 @@ fn parse_shape(v: &serde_json::Value) -> Result<Shape, String> {
 
 /// A shape string: a sum (`+`) of products (`*`) of literals and bounds, e.g. the input of a
 /// projection over two rows side by side, `backbone_hidden_size + backbone_hidden_size`.
-fn parse_dim(s: &str) -> Result<Dim, String> {
+pub(crate) fn parse_dim(s: &str) -> Result<Dim, String> {
     let terms: Vec<Dim> = s.split('+').map(parse_product).collect::<Result<_, _>>()?;
     // One term collapses to itself.
     Ok(canonical_add(terms))

@@ -148,6 +148,8 @@ pub enum ExternKind {
     /// multi-token-prediction head fuses with the next token's embedding. Written by the host
     /// from the target's forward; materialized into a tile by `rows_lowering::materialize_rows`.
     TargetHidden,
+    /// A host tensor bound by its position in the carrier's parameter list.
+    HostTensor(u32),
 }
 
 /// Which DSL prelude (extern + op name set) is in scope when a
@@ -155,7 +157,7 @@ pub enum ExternKind {
 /// [`Prelude::Decoder`]; every `#[vision_forward]` body uses
 /// [`Prelude::Vision`].
 ///
-/// The two preludes are disjoint, but the downstream IR
+/// The preludes have disjoint externs, but the downstream IR
 /// ([`Program`], the macro crate's `fuf::Fuf`) shares one type and one
 /// pipeline — preludes only influence what NAMES the parser /
 /// classifier accept on input.
@@ -170,6 +172,8 @@ pub enum Prelude {
     /// (VarlenAttention / VisionRope / QuickGelu / GeluErf
     /// reachable in addition to the shared core).
     Vision,
+    /// Tensor carrier: only its declared host inputs are in scope.
+    Tensor,
 }
 
 impl ExternKind {
@@ -184,7 +188,7 @@ impl ExternKind {
             .find(|k| k.prelude() == prelude && k.name() == name)
     }
 
-    /// Every extern.
+    /// Externs looked up by name.
     const ALL: [Self; 21] = [
         Self::InputIds,
         Self::Positions,
@@ -233,6 +237,7 @@ impl ExternKind {
             | Self::ReverseIndices
             | Self::PositionIds
             | Self::PosEmbeds => Prelude::Vision,
+            Self::HostTensor(_) => Prelude::Tensor,
         }
     }
 
@@ -260,6 +265,7 @@ impl ExternKind {
             Self::ReverseIndices => "reverse_indices",
             Self::PositionIds => "position_ids",
             Self::PosEmbeds => "pos_embeds",
+            Self::HostTensor(_) => "host_tensor",
         }
     }
 
@@ -270,6 +276,7 @@ impl ExternKind {
             RowsExtern::Pixels => Self::Pixels,
             RowsExtern::PosEmbeds => Self::PosEmbeds,
             RowsExtern::TargetHidden => Self::TargetHidden,
+            RowsExtern::HostTensor(index) => Self::HostTensor(index),
         }
     }
 }

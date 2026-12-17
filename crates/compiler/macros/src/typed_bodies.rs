@@ -51,7 +51,7 @@ pub(crate) fn trace_carrier_program(stem: &str, program: &Program) -> Inferred {
     let facts = scratchy_forward_compiler_frontend::carrier_facts::carrier_facts(
         &arch,
         stem,
-        carrier.vision,
+        carrier.kind == crate::parse_python::CarrierKind::Vision,
         program,
         &mut Vec::new(),
     );
@@ -68,6 +68,17 @@ pub(crate) fn typed(
     manifest: &WeightsManifest,
     facts: &typed_emit::CarrierFacts,
 ) -> Result<Inferred, String> {
+    typed_with_inputs(program, source, file, manifest, facts, &[])
+}
+
+pub(crate) fn typed_with_inputs(
+    program: &Program,
+    source: &str,
+    file: &str,
+    manifest: &WeightsManifest,
+    facts: &typed_emit::CarrierFacts,
+    input_rows: &[[Dim; 2]],
+) -> Result<Inferred, String> {
     let carrier = typed_emit::Carrier {
         module: "body",
         arch: "Body",
@@ -76,13 +87,18 @@ pub(crate) fn typed(
         program,
         manifest,
         facts,
+        input_rows,
     };
     let mut bounds = BTreeSet::new();
     let module = typed_emit::emit(&carrier, &mut bounds)?;
     let emitted = format!(
         "{}\n{module}\n{}",
         typed_emit::emit_markers(&bounds)?,
-        typed_emit::emit_dispatch(&[("Body".to_string(), "body".to_string())]),
+        typed_emit::emit_dispatch(&[(
+            "Body".to_string(),
+            "body".to_string(),
+            program.prelude == crate::classified::Prelude::Tensor,
+        )]),
     );
     let dir = scratch_dir();
     let main = dir.join("main.rs");

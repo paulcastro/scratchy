@@ -52,6 +52,7 @@ pub struct PublishedAs {
 
 #[derive(Clone, Debug, Default)]
 pub struct DeclaredArchSpec {
+    pub inputs: std::collections::BTreeMap<String, crate::dim::Shape>,
     pub safetensors: Option<VisionSafetensorsLayout>,
     pub fingerprint: Option<VisionDModelFingerprint>,
     pub patch_embed_flatten: Option<VisionPatchEmbedFlatten>,

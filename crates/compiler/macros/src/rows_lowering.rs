@@ -8,10 +8,9 @@
 //! exactly once, up front, rather than being hand-unrolled into every per-Impl
 //! `consumes_input_tiles` / `fan_out`.
 //!
-//! [`materialize_rows`] runs between [`crate::fuf::unroll`] and the solver. For each
-//! [`RowsExtern`] the body reads it synthesizes one `OpKind::LoadRows` node with no FUF inputs
-//! and the rank-2 output shape [`crate::shape::extern_shape`] gives that extern, and rewrites
-//! every FUF input that read the extern to read the new node's slot 0.
+//! The pass synthesizes one `OpKind::LoadRows` node with no FUF inputs for each [`RowsExtern`]
+//! the body reads, and rewrites its consumers to read the new node's slot 0. Fixed externs
+//! take their shape from [`crate::shape::extern_shape`]; tensor inputs keep their declared shape.
 //!
 //! Mirrors the role `EmbedRefImpl` plays for `input_ids`: an Impl that reads an ambient
 //! `ForwardCtx` field rather than a tile dataflow. `Embed` can carry that read itself because its
@@ -26,7 +25,18 @@ use scratchy_forward_compiler::RowsExtern;
 /// Synthesize one `LoadRows` tile per row extern the FUF reads and rewire every
 /// `FufInput::Extern` of that kind to read it. Sources the body never reads get no tile.
 pub(crate) fn materialize_rows(fuf: &mut Fuf) {
-    for source in RowsExtern::ALL {
+    materialize_host_rows(fuf, &[]);
+}
+
+pub(crate) fn materialize_host_rows(fuf: &mut Fuf, host: &[[crate::dim::Dim; 2]]) {
+    let fixed = RowsExtern::ALL
+        .into_iter()
+        .map(|source| (source, extern_shape(ExternKind::of_rows(source))));
+    let declared = host.iter().enumerate().map(|(slot, shape)| {
+        let slot = u32::try_from(slot).expect("host input index fits in u32");
+        (RowsExtern::HostTensor(slot), shape.to_vec())
+    });
+    for (source, shape) in fixed.chain(declared) {
         let kind = ExternKind::of_rows(source);
         let reads = |i: &FufInput| matches!(i, FufInput::Extern { kind: k, .. } if *k == kind);
         if !fuf.nodes.iter().any(|node| node.inputs.iter().any(reads)) {
@@ -38,7 +48,7 @@ pub(crate) fn materialize_rows(fuf: &mut Fuf) {
             id: load_id,
             op: OpKind::LoadRows(source),
             inputs: Vec::new(),
-            outputs: vec![extern_shape(kind)],
+            outputs: vec![shape],
         });
 
         for node in &mut fuf.nodes {
@@ -292,5 +302,41 @@ mod tests {
         let consumer = &fuf.nodes[0].inputs;
         assert!(matches!(consumer[0], FufInput::Tile { id, slot: 0 } if id == hidden));
         assert!(matches!(consumer[1], FufInput::Tile { id, slot: 0 } if id == pos));
+    }
+
+    #[test]
+    fn materialize_host_rows_keeps_each_declared_shape() {
+        let shapes = [[Dim::Lit(16), Dim::Lit(32)], [Dim::Lit(7), Dim::Lit(64)]];
+        let mut fuf = Fuf {
+            nodes: vec![
+                FufNode {
+                    id: TileId(0),
+                    op: OpKind::QuickGelu,
+                    inputs: vec![reads(ExternKind::HostTensor(1))],
+                    outputs: vec![shapes[1].to_vec()],
+                },
+                FufNode {
+                    id: TileId(1),
+                    op: OpKind::QuickGelu,
+                    inputs: vec![reads(ExternKind::HostTensor(0))],
+                    outputs: vec![shapes[0].to_vec()],
+                },
+            ],
+        };
+        materialize_host_rows(&mut fuf, &shapes);
+
+        let [second_consumer, first_consumer, first_load, second_load] = fuf.nodes.as_slice()
+        else {
+            panic!("one load per input");
+        };
+        assert_eq!(first_load.op, OpKind::LoadRows(RowsExtern::HostTensor(0)));
+        assert_eq!(second_load.op, OpKind::LoadRows(RowsExtern::HostTensor(1)));
+        assert_eq!(first_load.outputs, [shapes[0].to_vec()]);
+        assert_eq!(second_load.outputs, [shapes[1].to_vec()]);
+        for (consumer, load) in [(first_consumer, first_load), (second_consumer, second_load)] {
+            assert!(
+                matches!(consumer.inputs.as_slice(), [FufInput::Tile { id, slot: 0 }] if *id == load.id)
+            );
+        }
     }
 }

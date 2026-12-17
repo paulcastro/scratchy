@@ -42,12 +42,16 @@ fn typed_carrier_unrolls(stem: &str, configs: usize) -> (crate::classified::Prog
         unshaped.is_empty(),
         "{stem}: no traced shape for {unshaped:?}"
     );
-    let models = carrier_models(&arch, stem, carrier.vision);
+    let models = carrier_models(
+        &arch,
+        stem,
+        carrier.kind == crate::parse_python::CarrierKind::Vision,
+    );
     assert_eq!(models.len(), configs, "{stem}'s configs");
     for (cfg, _, model) in models {
         let model = model.unwrap_or_else(|e| panic!("{cfg}: {e:?}"));
         let mut prog = program.clone();
-        if !carrier.vision {
+        if carrier.kind != crate::parse_python::CarrierKind::Vision {
             prog.decoder_safetensors_prefix = model.arch.decoder_prefix.clone();
         }
         prog.weight_leaf_renames = model.arch.weight_leaf_renames.clone();
@@ -297,7 +301,7 @@ fn carriers(arch: &std::path::Path) -> Vec<(String, bool)> {
                     .unwrap();
             (
                 p.file_stem().unwrap().to_str().unwrap().to_string(),
-                carrier.vision,
+                carrier.kind == crate::parse_python::CarrierKind::Vision,
             )
         })
         .collect()
@@ -563,7 +567,7 @@ fn typed_carrier_rebundled(
     let mut facts = scratchy_forward_compiler_frontend::carrier_facts::carrier_facts(
         &arch,
         stem,
-        carrier.vision,
+        carrier.kind == crate::parse_python::CarrierKind::Vision,
         &program,
         &mut Vec::new(),
     );

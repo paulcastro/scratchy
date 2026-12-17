@@ -35,7 +35,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use scratchy_ir::model_facts::ModelFacts;
+use scratchy_ir::model_facts::{Attention, ModelFacts};
 use scratchy_subtile::extent::{DimId, Dims, Extent};
 use scratchy_subtile::handoff::{BundleTensor, Expansion, ExpansionId};
 use scratchy_subtile::lower::{
@@ -890,9 +890,45 @@ pub fn lower_decode_to_wavefront(
     num_tokens: u32,
     experts: ExpertBanks,
 ) -> Result<LoweredDecode, BridgeError> {
-    // The config params and the typed facts are ONE model — the bake holds them
-    // together, so the bridge takes them together.
-    let (model, facts) = (model.params, model.facts);
+    lower_to_wavefront(
+        fuf,
+        inferred,
+        bounds,
+        (model.params, model.facts.attention()),
+        pool,
+        num_tokens,
+        experts,
+    )
+}
+
+/// Tensor carriers have no decoder attention or resident KV geometry.
+pub(crate) fn lower_tensor_to_wavefront(
+    fuf: &Fuf,
+    inferred: &Inferred,
+    bounds: &BTreeMap<String, u64>,
+    model: &ModelParams,
+    num_tokens: u32,
+) -> Result<LoweredDecode, BridgeError> {
+    lower_to_wavefront(
+        fuf,
+        inferred,
+        bounds,
+        (model, None),
+        KvPool::at_context(PrefixCapacity::new(std::num::NonZeroU32::MIN)),
+        num_tokens,
+        ExpertBanks::Lower,
+    )
+}
+
+fn lower_to_wavefront(
+    fuf: &Fuf,
+    inferred: &Inferred,
+    bounds: &BTreeMap<String, u64>,
+    (model, attention): (&ModelParams, Option<Attention>),
+    pool: KvPool,
+    num_tokens: u32,
+    experts: ExpertBanks,
+) -> Result<LoweredDecode, BridgeError> {
     // Unwrap the typed pool to the plain counts once, at the boundary: the
     // context is `valid_len` and the length-mask columns, the rows are the
     // prefix `Source` size. The rest of the bridge keeps using plain `u32`s.
@@ -914,7 +950,6 @@ pub fn lower_decode_to_wavefront(
     // canonical without attention (a vision tower), which holds no op that reads it — and the
     // ONE presence check in this bridge refuses, by name, a graph that mixes the two. Below
     // this point every attention arm takes the value as proven ([`attn`]).
-    let attention = facts.attention();
     let reads_attention_facts = |op: &OpKind| {
         matches!(
             op,
@@ -2294,9 +2329,25 @@ pub fn lower_decode_to_wavefront(
             OpKind::LoadRows(source) => {
                 // A synthesized source tile whose width the FUF already carries.
                 let width = bx.out_cols(tile, 0, "host-staged rows cols")?;
+                use scratchy_forward_compiler::RowsExtern;
+                let rows = match source {
+                    RowsExtern::HostTensor(_) => {
+                        let row_dim = &bx.fuf.get(tile).outputs[0][0];
+                        Some(
+                            bx.extent(row_dim)
+                                .filter(|extent| !extent.is_empty())
+                                .ok_or(BridgeError::UnresolvedShape {
+                                    tile,
+                                    what: "declared host rows",
+                                })?,
+                        )
+                    }
+                    RowsExtern::Pixels | RowsExtern::PosEmbeds | RowsExtern::TargetHidden => None,
+                };
                 let op = SubOp::LoadRows {
                     source,
                     width: width.len(),
+                    rows,
                 };
                 let idx = bx.push_own(op, vec![], width.dim());
                 bx.produced.insert((tile.0, 0), Producer::Op(idx));

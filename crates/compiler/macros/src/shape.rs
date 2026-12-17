@@ -77,6 +77,7 @@ pub fn extern_shape(kind: ExternKind) -> Shape {
             Dim::Bound("num_tokens".into()),
             Dim::Bound("backbone_hidden_size".into()),
         ],
+        ExternKind::HostTensor(_) => vec![], // The carrier declares its shape, not the prelude.
     }
 }
 

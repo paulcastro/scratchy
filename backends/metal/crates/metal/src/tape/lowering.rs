@@ -6846,6 +6846,9 @@ fn lower_one(
                 RowsExtern::TargetHidden => {
                     (target(p)?.hidden().get(), RuntimeBindingKind::TargetHidden)
                 }
+                RowsExtern::HostTensor(_) => {
+                    return Err(LoweringError::HostTensorNeedsLoadHostRows);
+                }
             };
             let n_elems = eff_m * width as u32;
             LoweredCommand {
@@ -6872,6 +6875,36 @@ fn lower_one(
                     },
                     Binding::Runtime {
                         kind,
+                        binding_index: 1,
+                    },
+                ]),
+            }
+        }
+
+        I::LoadHostRows(Slot(out_slot), input, width, rows) => {
+            let n_elems =
+                rows.0
+                    .checked_mul(width.get())
+                    .ok_or(LoweringError::HostRowsTooLarge {
+                        rows: rows.0,
+                        width: width.get(),
+                    })?;
+            LoweredCommand {
+                kernel: KernelId::LoadRows,
+                library: "elementwise",
+                function: copy_rows_static_name(p.act_dtype()),
+                constants: super::kernel_constants::CopyRowsConstants {
+                    elements: super::ids::ElementCount(n_elems),
+                }
+                .into_baked(),
+                dispatch: DispatchShape::dispatch_1d(n_elems, THREADS_PER_GROUP),
+                bindings: baked(vec![
+                    Binding::ArenaSlot {
+                        slot: *out_slot,
+                        binding_index: 0,
+                    },
+                    Binding::Runtime {
+                        kind: RuntimeBindingKind::HostTensor(input.0),
                         binding_index: 1,
                     },
                 ]),
@@ -10118,7 +10151,7 @@ fn moe_per_expert_scale_symbol(p: &ModelFacts) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::tape::ids::DecodeRows;
     use scratchy_ir::CanonicalParams;
@@ -13880,7 +13913,11 @@ mod tests {
     }
 
     /// `step` lowered alone at `bucket_m` for a model of `p`. Pure-CPU.
-    fn lower_alone(p: &ModelFacts, step: &MetalStep, bucket_m: u32) -> Vec<TapeCommand> {
+    pub(in crate::tape) fn lower_alone(
+        p: &ModelFacts,
+        step: &MetalStep,
+        bucket_m: u32,
+    ) -> Vec<TapeCommand> {
         let (mut scratch, mut moe, mut roped_k) = (0u32, 0u32, 0u32);
         lower_one(
             p,
@@ -13930,6 +13967,38 @@ mod tests {
             assert_eq!(cmd.dispatch.threadgroups, (1, 1, 1));
             assert_eq!(cmd.dispatch.threads_per_threadgroup, (256, 1, 1));
         }
+    }
+
+    #[test]
+    fn declared_host_rows_are_not_m_scaled() {
+        use crate::tape::step::{ActivationWidth, HostInput, Rows};
+        let step =
+            MetalStep::LoadHostRows(Slot(3), HostInput(1), ActivationWidth::of_cols(64), Rows(7));
+        let cmds = lower_alone(&tp(), &step, 16);
+        let [cmd] = cmds.as_slice() else {
+            panic!("one host copy");
+        };
+        let cmd = cmd.lowered();
+        assert_eq!(cmd.kernel, KernelId::LoadRows);
+        assert_eq!(
+            cmd.constants,
+            &[crate::tape::constants::ConstantValue::uint(4u16, 7 * 64)]
+        );
+        assert_eq!(cmd.dispatch.threadgroups, (2, 1, 1));
+        assert_eq!(cmd.dispatch.m_scaling, None);
+        assert_eq!(
+            cmd.bindings,
+            &[
+                Binding::ArenaSlot {
+                    slot: 3,
+                    binding_index: 0
+                },
+                Binding::Runtime {
+                    kind: RuntimeBindingKind::HostTensor(1),
+                    binding_index: 1
+                },
+            ]
+        );
     }
 
     /// The embed splice dispatches whole rows: a grid row per bucket row,

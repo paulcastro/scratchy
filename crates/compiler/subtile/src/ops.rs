@@ -170,7 +170,7 @@ macro_rules! for_each_subop {
             // Host-staged: the buffer is delivered by the runtime, not by an operand — so there is
             // no operand to inherit rows from.
             LoadRows [SubOp::LoadRows { .. }] arity = (|n| n == 0), cols = [field width],
-                rows = [m], gemm_w = [none], tp = [whole];
+                rows = [declared_or_m], gemm_w = [none], tp = [whole];
             // The index table is a runtime input, not an operand — hence ONE.
             EmbeddingGather [SubOp::EmbeddingGather { .. }] arity = (|n| n == 1), cols = [in0],
                 rows = [in0], gemm_w = [none], tp = [whole];
@@ -395,28 +395,38 @@ macro_rules! __out_cols_extent_body {
 }
 
 // ── Derived: output rows ────────────────────────────────────────────
-// The same shape of derivation as `out_cols`, over the `rows` class. The two classes:
+// The same shape of derivation as `out_cols`, over the `rows` class:
 // - `[in0]` — the op preserves its operand 0's row count (the row scale a per-head Reshape
 //   view introduced is carried by the tensors and inherited through operand 0);
 // - `[m]` — the op's output rows are the TOKEN count `m`;
+// - `[declared_or_m]` — the op's own declared extent, or the token count for a fixed extern;
 // - `[scale f]` — Reshape's own `m · mult / div`, the one op the front end states a scale for.
 // A field-reading class binds the row's own field name in the pattern.
 macro_rules! __out_rows_pat {
-    ($kind:ident, $pat:pat, [scale $f:ident]) => {
+    ($kind:ident, $pat:pat, $declared:ident, [scale $f:ident]) => {
         $crate::subtile_ir::SubOp::$kind { $f, .. }
     };
-    ($kind:ident, $pat:pat, $rows:tt) => {
+    ($kind:ident, $pat:pat, $declared:ident, [declared_or_m]) => {
+        $crate::subtile_ir::SubOp::$kind {
+            rows: $declared,
+            ..
+        }
+    };
+    ($kind:ident, $pat:pat, $declared:ident, $rows:tt) => {
         $pat
     };
 }
 macro_rules! __out_rows_body {
-    ($w:ident, $m:ident, [in0]) => {
+    ($w:ident, $m:ident, $declared:ident, [in0]) => {
         $w(0)
     };
-    ($w:ident, $m:ident, [m]) => {
+    ($w:ident, $m:ident, $declared:ident, [m]) => {
         $m
     };
-    ($w:ident, $m:ident, [scale $f:ident]) => {{
+    ($w:ident, $m:ident, $declared:ident, [declared_or_m]) => {
+        $declared.map_or($m, $crate::extent::Extent::len)
+    };
+    ($w:ident, $m:ident, $declared:ident, [scale $f:ident]) => {{
         let r = u64::from($m) * u64::from($f.mult());
         let d = u64::from($f.div());
         assert!(
@@ -452,13 +462,16 @@ macro_rules! __carries_cols_body {
 }
 
 macro_rules! __out_rows_extent_body {
-    ($w:ident, $m:ident, $dims:ident, [in0]) => {
+    ($w:ident, $m:ident, $dims:ident, $declared:ident, [in0]) => {
         $w(0)
     };
-    ($w:ident, $m:ident, $dims:ident, [m]) => {
+    ($w:ident, $m:ident, $dims:ident, $declared:ident, [m]) => {
         $m
     };
-    ($w:ident, $m:ident, $dims:ident, [scale $f:ident]) => {
+    ($w:ident, $m:ident, $dims:ident, $declared:ident, [declared_or_m]) => {
+        $declared.unwrap_or($m)
+    };
+    ($w:ident, $m:ident, $dims:ident, $declared:ident, [scale $f:ident]) => {
         $dims.scaled($m, $f.mult(), $f.div())
     };
 }
@@ -622,8 +635,8 @@ macro_rules! __derive_registry {
                 use $crate::subtile_ir::{EwKind, SubOp};
                 let n = self.out_rows(m.len(), |k| operand_rows(k).len());
                 let e = match self {
-                    $( __out_rows_pat!($kind, $pat, $rows) =>
-                        __out_rows_extent_body!(operand_rows, m, dims, $rows), )*
+                    $( __out_rows_pat!($kind, $pat, declared, $rows) =>
+                        __out_rows_extent_body!(operand_rows, m, dims, declared, $rows), )*
                 };
                 debug_assert_eq!(e.len(), n, "{}: the rows' extent is their number", self.name());
                 e
@@ -637,8 +650,8 @@ macro_rules! __derive_registry {
             pub fn out_rows(&self, m: u32, operand_rows: impl Fn(usize) -> u32) -> u32 {
                 use $crate::subtile_ir::{EwKind, SubOp};
                 match self {
-                    $( __out_rows_pat!($kind, $pat, $rows) =>
-                        __out_rows_body!(operand_rows, m, $rows), )*
+                    $( __out_rows_pat!($kind, $pat, declared, $rows) =>
+                        __out_rows_body!(operand_rows, m, declared, $rows), )*
                 }
             }
 
@@ -676,3 +689,35 @@ macro_rules! __derive_registry {
     };
 }
 for_each_subop!(__derive_registry);
+#[cfg(test)]
+mod row_tests {
+    use crate::{extent::Dims, lower::ArchOp, subtile_ir::SubOp};
+    use scratchy_tensors::dim::Dim;
+
+    #[test]
+    fn host_rows_use_their_declared_extent() {
+        let mut dims = Dims::default();
+        let bucket = dims.extent(Dim::Bound("num_tokens".into()), 16);
+        let declared = dims.extent(Dim::Bound("context_rows".into()), 7);
+        let host: ArchOp = SubOp::LoadRows {
+            source: scratchy_ir::RowsExtern::HostTensor(0),
+            width: 32,
+            rows: Some(declared),
+        };
+        let pixels: ArchOp = SubOp::LoadRows {
+            source: scratchy_ir::RowsExtern::Pixels,
+            width: 32,
+            rows: None,
+        };
+        for (op, expected) in [(host, declared), (pixels, bucket)] {
+            assert_eq!(
+                op.out_rows(bucket.len(), |_| panic!("a host load has no operands")),
+                expected.len()
+            );
+            assert_eq!(
+                op.out_rows_extent(bucket, |_| panic!("a host load has no operands"), &mut dims),
+                expected,
+            );
+        }
+    }
+}

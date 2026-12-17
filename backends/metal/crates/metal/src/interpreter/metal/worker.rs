@@ -974,6 +974,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
                 pixels,
                 vision_pos_embeds,
                 target_hidden,
+                host_tensors,
                 mm_embeds,
                 mm_dst_rows,
                 mrope_cos_sin,
@@ -1052,6 +1053,10 @@ impl<W: CanonicalParams> MetalWorker<W> {
             // dispatch-baked address, so the same lazy-pager hazard (16-byte placeholder
             // elsewhere).
             pin(target_hidden);
+            for tensor in host_tensors {
+                let (buffer, _) = tensor.home().binding();
+                pin(&buffer);
+            }
             pin(mm_embeds);
             pin(mm_dst_rows);
             pin(mrope_cos_sin);
@@ -1797,8 +1802,8 @@ fn resolve_bindings(
                 kind,
                 binding_index,
             } => {
-                let buf = runtime.buffer_for(*kind).clone();
-                (buf, 0u64, *binding_index as u64)
+                let (buffer, offset) = runtime.binding_for(*kind);
+                (buffer, offset, *binding_index as u64)
             }
             Binding::Scratch { binding_index } => {
                 let scratch = splitk_scratch.ok_or(WorkerError::ScratchBufferMissing {
@@ -2387,6 +2392,7 @@ mod tests {
             pixels: alloc_buffer(device, 16),
             vision_pos_embeds: alloc_buffer(device, 16),
             target_hidden: alloc_buffer(device, 16),
+            host_tensors: Vec::new(),
             mm_embeds: alloc_buffer(device, 16),
             mm_dst_rows: alloc_buffer(device, 16),
             mrope_cos_sin: alloc_buffer(device, 16),

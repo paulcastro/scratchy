@@ -1988,6 +1988,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                             pixels: alloc(METAL_VISION_PIXELS_BYTES),
                             vision_pos_embeds: alloc(METAL_VISION_POSEMB_BYTES),
                             target_hidden: alloc(METAL_TARGET_HIDDEN_BYTES),
+                            host_tensors: Vec::new(),
                             mm_embeds: alloc(METAL_MM_EMBEDS_BYTES),
                             mm_dst_rows: alloc(METAL_MM_DST_ROWS_BYTES),
                             mrope_cos_sin: alloc(METAL_MROPE_COS_SIN_BYTES),

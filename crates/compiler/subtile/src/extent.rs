@@ -37,7 +37,7 @@ impl DimId {
 }
 
 /// A number and the dim it is the value of.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Extent {
     n: u32,
     dim: DimId,

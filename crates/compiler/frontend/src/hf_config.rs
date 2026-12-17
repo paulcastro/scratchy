@@ -458,3 +458,88 @@ pub fn arch_facts(json: &serde_json::Value) -> Result<ArchFacts, String> {
         params: parse_params(json)?,
     })
 }
+
+/// The declared host shapes in a tensor carrier's `arch.json`.
+pub fn declared_inputs(
+    json: &serde_json::Value,
+) -> Result<std::collections::BTreeMap<String, crate::dim::Shape>, String> {
+    use crate::dim::Dim;
+    let Some(inputs) = json.get("inputs") else {
+        return Ok(Default::default());
+    };
+    let entries = inputs
+        .as_object()
+        .ok_or("`inputs` must be a map of named shapes")?;
+    entries
+        .iter()
+        .map(|(name, value)| {
+            let axes = value
+                .as_array()
+                .ok_or_else(|| format!("input `{name}` needs a shape array"))?;
+            if !matches!(axes.len(), 1 | 2 | 4) {
+                return Err(format!(
+                    "input `{name}` needs a rank-1, rank-2 or rank-4 shape"
+                ));
+            }
+            let shape = axes
+                .iter()
+                .enumerate()
+                .map(|(axis, value)| {
+                    let dim = match value {
+                        serde_json::Value::String(s) => crate::weights_manifest::parse_dim(s),
+                        value => value
+                            .as_u64()
+                            .map(Dim::Lit)
+                            .ok_or_else(|| format!("not a dimension: {value}")),
+                    }
+                    .map_err(|why| format!("input `{name}` axis {axis}: {why}"))?;
+                    fn valid(dim: &Dim) -> bool {
+                        match dim {
+                            Dim::Lit(n) => *n > 0,
+                            Dim::Bound(s) => {
+                                let mut chars = s.chars();
+                                chars
+                                    .next()
+                                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                                    && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+                            }
+                            Dim::Mul(terms) => terms.iter().all(valid),
+                            Dim::Add(_)
+                            | Dim::Div(..)
+                            | Dim::FloorDiv(..)
+                            | Dim::CeilDiv(..)
+                            | Dim::Min(..) => false,
+                        }
+                    }
+                    if !valid(&dim) {
+                        return Err(format!(
+                            "input `{name}` axis {axis}: expected positive dimensions, got {value}"
+                        ));
+                    }
+                    Ok(dim)
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            Ok((name.clone(), shape))
+        })
+        .collect()
+}
+
+/// Flatten each declared input to `[rows, width]`, in `def` parameter order.
+pub fn input_rows(
+    names: &[String],
+    declared: &std::collections::BTreeMap<String, crate::dim::Shape>,
+) -> Result<Vec<[crate::dim::Dim; 2]>, String> {
+    names
+        .iter()
+        .map(|name| {
+            let (width, axes) =
+                declared
+                    .get(name)
+                    .and_then(|s| s.split_last())
+                    .ok_or_else(|| {
+                        format!("host input `{name}` has no shape declared in arch.json `inputs`")
+                    })?;
+            Ok([crate::dim::canonical_mul(axes.to_vec()), width.clone()])
+        })
+        .collect()
+}

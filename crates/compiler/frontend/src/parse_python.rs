@@ -33,6 +33,14 @@ use crate::ast::{Ast, BoolExpr, BoundExpr, DimSpec, Expr, InSet, Stmt};
 use proc_macro2::Span;
 use std::fmt;
 
+/// The forward contract selected by a carrier's decorator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CarrierKind {
+    Decoder,
+    Vision,
+    Tensor,
+}
+
 /// The carrier `def` plus its decorator metadata.
 ///
 /// A carrier declares its arch's MATH only. The arch's other facts —
@@ -45,8 +53,7 @@ pub struct PythonCarrier {
     pub ast: Ast,
     /// The arch name (the `def`'s name).
     pub arch_name: String,
-    /// True for `@vision_forward`, false for `@forward`.
-    pub vision: bool,
+    pub kind: CarrierKind,
     /// `workloads = [...]` from the decorator (`None` = default ladder).
     pub workloads: Option<Vec<u64>>,
     /// `sk_buckets = [...]` from the decorator (`None` = default ladder).
@@ -55,10 +62,13 @@ pub struct PythonCarrier {
     pub processor: Option<syn::Path>,
     /// `pixel_pack = <path>` from the decorator (vision carriers).
     pub pixel_pack: Option<syn::Path>,
+    /// Tensor host inputs in `def` parameter order.
+    pub inputs: Vec<String>,
+    /// Declared inputs that arrive as `f32`.
+    pub f32_inputs: Vec<String>,
 }
 
-/// Parse a `.py` carrier file: the `@forward`/`@vision_forward`-decorated
-/// top-level `def`, its decorator metadata, and its body as DSL statements.
+/// Parse a `.py` carrier's decorated `def`, metadata, and body as DSL statements.
 pub fn parse_python_file(text: &str) -> Result<PythonCarrier, String> {
     let mut p = Parser {
         toks: lex(text)?,
@@ -598,7 +608,7 @@ impl Parser {
 
     // ── top level ──
 
-    /// Decorators + `def name():` + body. `prior` is the carrier
+    /// Decorators + `def` + body. `prior` is the carrier
     /// already seen, if any — a second `def` is an error.
     fn carrier(&mut self, prior: Option<PythonCarrier>) -> Result<PythonCarrier, String> {
         if prior.is_some() {
@@ -625,13 +635,49 @@ impl Parser {
         self.bump();
         let arch_name = self.name("the carrier's name")?;
         self.expect_op("(")?;
-        if !self.eat_op(")") {
-            return Err(err(
-                self.at(),
-                "the carrier `def` takes no parameters — its inputs are the prelude's free names",
-            ));
-        }
         let mut carrier = carrier_meta(arch_name, &decorators, def_at)?;
+        let params_at = self.at();
+        match carrier.kind {
+            CarrierKind::Decoder | CarrierKind::Vision => {
+                if !self.eat_op(")") {
+                    return Err(err(
+                        params_at,
+                        "the carrier `def` takes no parameters — its inputs are the prelude's free names",
+                    ));
+                }
+            }
+            CarrierKind::Tensor => {
+                if self.eat_op(")") {
+                    return Err(err(
+                        params_at,
+                        "`@tensor_forward` requires host input parameters in its `def`",
+                    ));
+                }
+                loop {
+                    let at = self.at();
+                    let name = self.name("a host input parameter")?;
+                    if carrier.inputs.contains(&name) {
+                        return Err(err(at, format!("duplicate host input parameter `{name}`")));
+                    }
+                    carrier.inputs.push(name);
+                    if self.eat_op(")") {
+                        break;
+                    }
+                    self.expect_op(",")?;
+                    if self.eat_op(")") {
+                        break;
+                    }
+                }
+                for name in &carrier.f32_inputs {
+                    if !carrier.inputs.contains(name) {
+                        return Err(err(
+                            params_at,
+                            format!("`f32_inputs` entry `{name}` is not a `def` parameter"),
+                        ));
+                    }
+                }
+            }
+        }
         self.expect_op(":")?;
         self.expect(&Tok::Newline, "a line break after `:`")?;
         self.expect(&Tok::Indent, "an indented block")?;
@@ -1094,13 +1140,16 @@ fn carrier_meta(
             statements: Vec::new(),
         },
         arch_name,
-        vision: false,
+        kind: CarrierKind::Decoder,
         workloads: None,
         sk_buckets: None,
         processor: None,
         pixel_pack: None,
+        inputs: Vec::new(),
+        f32_inputs: Vec::new(),
     };
-    let undecorated = "carrier `def` must be decorated with `@forward` or `@vision_forward(...)`";
+    let undecorated =
+        "carrier `def` must be decorated with `@forward`, `@vision_forward` or `@tensor_forward`";
     let dec = match decorators {
         [] => return Err(err(def_at, undecorated)),
         [dec] => dec,
@@ -1129,17 +1178,51 @@ fn carrier_meta(
         }
         other => return Err(err(other.at(), undecorated)),
     };
-    carrier.vision = match name.as_str() {
-        "forward" => false,
-        "vision_forward" => true,
+    carrier.kind = match name.as_str() {
+        "forward" => CarrierKind::Decoder,
+        "vision_forward" => CarrierKind::Vision,
+        "tensor_forward" => CarrierKind::Tensor,
         _ => {
             return Err(err(
                 dec.at(),
-                format!("unknown decorator `@{name}` — expected `@forward` / `@vision_forward`"),
+                format!(
+                    "unknown decorator `@{name}` — expected `@forward` / `@vision_forward` / `@tensor_forward`"
+                ),
             ));
         }
     };
     for (key, value) in kwargs {
+        if carrier.kind == CarrierKind::Tensor {
+            match (key.as_str(), value) {
+                ("workloads", PyExpr::List(elts, _)) => {
+                    carrier.workloads = Some(
+                        elts.iter()
+                            .map(|elt| int_lit(elt, "each `workloads` entry"))
+                            .collect::<Result<_, _>>()?,
+                    );
+                }
+                ("f32_inputs", PyExpr::List(elts, _)) => {
+                    for elt in elts {
+                        let PyExpr::Name(name, _) = elt else {
+                            return Err(err(
+                                elt.at(),
+                                "`f32_inputs` entries must be parameter names",
+                            ));
+                        };
+                        carrier.f32_inputs.push(name.clone());
+                    }
+                }
+                _ => {
+                    return Err(err(
+                        value.at(),
+                        format!(
+                            "unknown or ill-typed decorator argument `{key}` — expected `workloads = [..]` or `f32_inputs = [..]`"
+                        ),
+                    ));
+                }
+            }
+            continue;
+        }
         match (key.as_str(), value) {
             ("workloads" | "sk_buckets", PyExpr::List(elts, _)) => {
                 let what = format!("each `{key}` entry");
@@ -2068,7 +2151,7 @@ mod tests {
         )
         .expect("decorator parse");
         assert_eq!(carrier.arch_name, "vision");
-        assert!(carrier.vision);
+        assert_eq!(carrier.kind, CarrierKind::Vision);
         assert_eq!(carrier.workloads, Some(vec![256, 1024]));
         assert!(carrier.sk_buckets.is_none());
         let processor = carrier.processor.expect("processor path");
@@ -2085,12 +2168,86 @@ mod tests {
         )
         .expect("decorator parse");
         assert_eq!(carrier.arch_name, "plain");
-        assert!(!carrier.vision);
+        assert_eq!(carrier.kind, CarrierKind::Decoder);
         assert!(carrier.workloads.is_none());
         // An explicit empty list is kept distinct from an omitted one.
         assert_eq!(carrier.sk_buckets, Some(vec![]));
 
         parse_err("@forward(bogus=1)\ndef f():\n    x = y\n    return x\n");
+    }
+
+    #[test]
+    fn tensor_carrier_preserves_declared_input_order() {
+        let carrier = parse_python_file(
+            "@tensor_forward(workloads=[16], f32_inputs=[b])\ndef f(a, b):\n    x = add(b, a)\n    return x\n",
+        )
+        .expect("tensor carrier");
+        assert_eq!(carrier.kind, CarrierKind::Tensor);
+        assert_eq!(carrier.inputs, ["a", "b"]);
+        assert_eq!(carrier.f32_inputs, ["b"]);
+        assert_eq!(carrier.workloads, Some(vec![16]));
+        let program = crate::classify::carrier_program(&carrier).expect("classified tensor body");
+        use crate::classified::{Expr, ExternKind, Stmt};
+        let [
+            Stmt::Assign {
+                value: Expr::Call { args, .. },
+                ..
+            },
+        ] = program.statements.as_slice()
+        else {
+            panic!("expected the tensor call");
+        };
+        assert!(matches!(
+            args.as_slice(),
+            [
+                Expr::Extern {
+                    kind: ExternKind::HostTensor(1),
+                    index: None
+                },
+                Expr::Extern {
+                    kind: ExternKind::HostTensor(0),
+                    index: None
+                },
+            ]
+        ));
+    }
+
+    #[test]
+    fn tensor_carrier_requires_input_parameters() {
+        let error = parse_err("@tensor_forward\ndef f():\n    x = y\n    return x\n");
+        assert!(error.contains("requires host input parameters"), "{error}");
+    }
+
+    #[test]
+    fn tensor_carrier_refuses_unknown_f32_input() {
+        let error =
+            parse_err("@tensor_forward(f32_inputs=[c])\ndef f(a):\n    x = a\n    return x\n");
+        assert!(
+            error.contains("`f32_inputs` entry `c` is not a `def` parameter"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn decoder_carrier_keeps_no_parameters_diagnostic() {
+        let error = parse_err("@forward\ndef f(a):\n    x = a\n    return x\n");
+        assert_eq!(
+            error,
+            "line 2:7: the carrier `def` takes no parameters — its inputs are the prelude's free names",
+        );
+    }
+
+    #[test]
+    fn tensor_carrier_refuses_other_decorator_keywords() {
+        for key in ["classes", "dtype", "sk_buckets", "processor", "pixel_pack"] {
+            let error = parse_err(&format!(
+                "@tensor_forward({key}=[])\ndef f(a):\n    x = a\n    return x\n",
+            ));
+            assert!(
+                error.contains(&format!("unknown or ill-typed decorator argument `{key}`")),
+                "{error}"
+            );
+        }
     }
 
     #[test]

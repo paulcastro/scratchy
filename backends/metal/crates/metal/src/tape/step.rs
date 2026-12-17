@@ -379,7 +379,17 @@ pub enum MetalStep {
     RopedAttention(Box<RopedAttention>),
     /// An MLA attention in its un-absorbed form (`MetalFusion::UnabsorbedMla`).
     MlaUnabsorbed(Box<MlaUnabsorbed>),
+    /// Copy a declared host input into its arena slot with a fixed extent.
+    LoadHostRows(Slot, HostInput, ActivationWidth, Rows),
 }
+
+/// The index of a declared input in its carrier's parameter list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostInput(pub u32);
+
+/// A declared input's own row count in this tape's workload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rows(pub u32);
 
 /// A multi-head latent attention's geometry: the model facts' own value.
 pub use scratchy_ir::model_facts::Mla;
@@ -942,6 +952,7 @@ impl MetalStep {
             | S::VarlenAttention(..)
             | S::VisionRope(..)
             | S::LoadRows(..)
+            | S::LoadHostRows(..)
             | S::EmbeddingGather(..)
             | S::GateSplit(..)
             | S::GateApply(..)
@@ -1111,5 +1122,59 @@ impl MetalStepTape {
             }
         }
         total
+    }
+}
+
+#[cfg(test)]
+mod load_rows_tests {
+    use super::*;
+    use scratchy_ir::RowsExtern;
+    use scratchy_ir::model_facts::{
+        AttnScale, HeadDim, HiddenSize, InFeatures, ModelFacts, QueryHeads, Target, TargetRouting,
+        Vision, VisionRopePairing,
+    };
+
+    #[test]
+    fn load_rows_step_serializes_as_before() {
+        // MetalStep is compile-time-only. The lowered command is the serialized tape ABI.
+        let mut facts = super::super::facts::llama_like(
+            32,
+            4,
+            64,
+            8192,
+            2048,
+            0.125,
+            super::super::lowered::MetalDtype::Bf16,
+        )
+        .parts();
+        facts.vision = Some(Vision::new(
+            QueryHeads::new(1),
+            HeadDim::new(64),
+            InFeatures::new(64),
+            VisionRopePairing::RotateHalf,
+            AttnScale::new(0.125),
+            None,
+            None,
+        ));
+        facts.target = Some(Target::new(HiddenSize::new(64), TargetRouting::Dense));
+        let facts = ModelFacts::new(facts);
+        for (source, wire_kind) in [
+            (RowsExtern::Pixels, "Pixels"),
+            (RowsExtern::PosEmbeds, "VisionPosEmbeds"),
+            (RowsExtern::TargetHidden, "TargetHidden"),
+        ] {
+            let step = MetalStep::LoadRows(Slot(3), source);
+            let commands = super::super::lowering::tests::lower_alone(&facts, &step, 16);
+            let [command] = commands.as_slice() else {
+                panic!("one legacy copy for {source:?}");
+            };
+            let actual = serde_json::to_vec(command.dispatch().expect("copy dispatch")).unwrap();
+            let expected = [
+                r#"{"kernel":"LoadRows","library":"elementwise","function":"copy_rows_bf16","constants":[{"index":4,"bits":1024,"ty":"UInt"}],"dispatch":{"threadgroups":[4,1,1],"threads_per_threadgroup":[256,1,1],"m_scaling":{"axis":"X","bucket_m":16,"set_axis":null}},"bindings":[{"ArenaSlot":{"slot":3,"binding_index":0}},{"Runtime":{"kind":""#,
+                wire_kind,
+                r#"","binding_index":1}}]}"#,
+            ].concat();
+            assert_eq!(actual, expected.as_bytes(), "{source:?}");
+        }
     }
 }

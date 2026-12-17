@@ -49,7 +49,7 @@ fn emit_typed_carriers() {
         match emit_carrier(&arch_root, stem, &mut bounds) {
             Ok((emitted, arch, module)) => {
                 modules.push_str(&emitted);
-                dispatch.push((arch, module));
+                dispatch.push((arch, module.0, module.1));
             }
             Err(why) => refused.push(why),
         }
@@ -80,7 +80,7 @@ fn emit_carrier(
     arch_root: &std::path::Path,
     stem: &str,
     bounds: &mut std::collections::BTreeSet<String>,
-) -> Result<(String, String, String), String> {
+) -> Result<(String, String, (String, bool)), String> {
     let dsl = arch_root.join("dsl").join(format!("{stem}.py"));
     let configs = arch_root.join("configs").join(stem);
     println!("cargo:rerun-if-changed={}", dsl.display());
@@ -100,7 +100,16 @@ fn emit_carrier(
     let manifest = weights_manifest::load_or_empty(&configs)
         .map_err(|e| format!("{}: {e:?}", configs.display()))?;
     let mut read = Vec::new();
-    let facts = carrier_facts::carrier_facts(arch_root, stem, carrier.vision, &program, &mut read);
+    use parse_python::CarrierKind;
+    let facts = carrier_facts::carrier_facts(
+        arch_root,
+        stem,
+        carrier.kind == CarrierKind::Vision,
+        &program,
+        &mut read,
+    );
+    let input_rows =
+        scratchy_forward_compiler_frontend::hf_config::input_rows(&carrier.inputs, &facts.inputs)?;
     for path in read {
         println!("cargo:rerun-if-changed={}", path.display());
     }
@@ -115,8 +124,13 @@ fn emit_carrier(
             program: &program,
             manifest: &manifest,
             facts: &facts,
+            input_rows: &input_rows,
         },
         bounds,
     )?;
-    Ok((emitted, carrier.arch_name, module))
+    Ok((
+        emitted,
+        carrier.arch_name,
+        (module, carrier.kind == CarrierKind::Tensor),
+    ))
 }

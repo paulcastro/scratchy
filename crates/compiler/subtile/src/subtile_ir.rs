@@ -1199,9 +1199,16 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
             | SubOp::DraftWindowStore
             | SubOp::DraftWindowLoad
             | SubOp::DraftSelect => {}
-            SubOp::LoadRows { source, width } => {
+            SubOp::LoadRows {
+                source,
+                width,
+                rows,
+            } => {
                 source.hash(h);
                 width.hash(h);
+                if let Some(rows) = rows {
+                    rows.hash(h);
+                }
             }
             SubOp::EmbeddingGather { indices_kind } => indices_kind.hash(h),
             SubOp::VarlenAttention { cu_kind } => cu_kind.hash(h),
@@ -1617,6 +1624,8 @@ pub enum SubOp<F: RopeForm = NeoX, S: OpStage = Tiled> {
     LoadRows {
         source: scratchy_ir::RowsExtern,
         width: u32,
+        /// Declared host rows; fixed externs use the bucket's rows instead.
+        rows: Option<Extent>,
     },
     /// Row permutation by a host-staged index table — Qwen2.5-VL window attention gathers into
     /// window order on encoder entry (`indices_kind` 0) and back after the merger (1). The table
@@ -4938,7 +4947,15 @@ pub fn lower_region(
             SubOp::DraftWindowStore => SubOp::DraftWindowStore,
             SubOp::DraftWindowLoad => SubOp::DraftWindowLoad,
             SubOp::DraftSelect => SubOp::DraftSelect,
-            SubOp::LoadRows { source, width } => SubOp::LoadRows { source, width },
+            SubOp::LoadRows {
+                source,
+                width,
+                rows,
+            } => SubOp::LoadRows {
+                source,
+                width,
+                rows,
+            },
             SubOp::EmbeddingGather { indices_kind } => SubOp::EmbeddingGather { indices_kind },
             SubOp::VisionRope => SubOp::VisionRope,
             SubOp::VarlenAttention { cu_kind } => SubOp::VarlenAttention { cu_kind },

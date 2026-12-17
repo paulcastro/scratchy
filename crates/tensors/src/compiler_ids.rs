@@ -33,9 +33,11 @@ pub enum RowsExtern {
     /// Another forward's final hidden states, `[num_tokens, hidden_size]` — what a
     /// multi-token-prediction head reads from its target model.
     TargetHidden,
+    /// A tensor carrier's declared input at this parameter index.
+    HostTensor(u32),
 }
 
 impl RowsExtern {
-    /// Every source, in the order a forward materializes the ones it reads.
+    /// Fixed sources, in the order a forward materializes the ones it reads.
     pub const ALL: [Self; 3] = [Self::Pixels, Self::PosEmbeds, Self::TargetHidden];
 }

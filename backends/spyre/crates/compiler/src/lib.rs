@@ -56,6 +56,40 @@ impl TargetEmitter for Spyre {
         "spyre"
     }
 
+    fn lowered_op_names(&self) -> &'static [&'static str] {
+        // The implemented arms of lower_one_node, including its supported splice rows.
+        const LOWERED: &[&str] = &[
+            "Add",
+            "AllGather",
+            "AllReduce",
+            "AttnDecode",
+            "BiasAdd",
+            "ChainStage",
+            "EmbedRowGather",
+            "Gelu",
+            "KvAppend",
+            "KvQuantize",
+            "MatmulTile",
+            "Mul",
+            "ReduceScatter",
+            "Reshape",
+            "RmsNorm",
+            "RmsNormApply",
+            "RmsNormReduce",
+            "RmsNormUnit",
+            "RopeAppend",
+            "RopeRotate",
+            "Sample",
+            "ScalarMul",
+            "ScalarWeightMul",
+            "Silu",
+            "SiluMul",
+            "Sub",
+            "TanhSoftCap",
+        ];
+        LOWERED
+    }
+
     fn kv_store(&self) -> KvStore {
         if self.kv_fp8 {
             KvStore::Fp8E4m3(FP8_HEADS)
@@ -327,6 +361,58 @@ fn dim_speller(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tensor_carrier_refusal_names_the_unsupported_ops() {
+        use scratchy_forward_compiler_macro::{
+            Scope, compile_carrier, parse_python_file, render_tokens,
+        };
+        use std::fs;
+
+        let root =
+            std::env::temp_dir().join(format!("scratchy-spyre-tensor-{}", std::process::id()));
+        fs::create_dir(&root).expect("probe directory");
+        let configs = root.join("configs/probe_carrier");
+        let dsl = root.join("dsl");
+        fs::create_dir_all(&configs).expect("configs directory");
+        fs::create_dir(&dsl).expect("dsl directory");
+        let source = "@tensor_forward\ndef probe_carrier(a):\n    y = gemm(a, proj)\n    out = bias_add(y, proj.bias)\n    return out\n";
+        fs::write(dsl.join("probe_carrier.py"), source).expect("DSL fixture");
+        fs::write(configs.join("arch.json"), r#"{"inputs":{"a":[1,64]}}"#).expect("arch fixture");
+        fs::write(
+            configs.join("weights.json"),
+            r#"{"proj":["64","64"],"proj.bias":["64"]}"#,
+        )
+        .expect("weights fixture");
+        fs::write(
+            configs.join("probe.json"),
+            r#"{"num_hidden_layers":1,"head_dim":64,"rope_theta":10000.0}"#,
+        )
+        .expect("model fixture");
+
+        let spyre = Spyre::of_kv_features(false, false);
+        let carrier = parse_python_file(source).expect("parse tensor carrier");
+        let compiled = compile_carrier(carrier, &configs, None, &Scope::all(), &spyre);
+        fs::remove_dir_all(&root).expect("remove probe directory");
+        let mut rendered = String::new();
+        render_tokens(compiled.expect("shared tensor lowering"), &mut rendered);
+        let mut tokens = rendered.split_whitespace();
+        assert_eq!(tokens.next(), Some("compile_error"), "{rendered}");
+        assert_eq!(tokens.next(), Some("!"), "{rendered}");
+        assert!(
+            rendered.contains("spyre has no tensor-forward player: probe_carrier"),
+            "{rendered}"
+        );
+        let (_, tail) = rendered
+            .split_once("(ops with no spyre lowering: ")
+            .expect("unsupported op list");
+        let (list, _) = tail.split_once(')').expect("closed unsupported op list");
+        assert_eq!(list, "LoadRows");
+        assert!(
+            !list.contains("MatmulTile") && !list.contains("BiasAdd"),
+            "{list}"
+        );
+    }
 
     /// `kv/dense` named wins over the default `kv/fp8`; `kv/fp8` alone selects the float8 store;
     /// naming neither keeps the 16-bit one.

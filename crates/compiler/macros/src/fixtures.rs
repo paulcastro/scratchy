@@ -89,7 +89,7 @@ pub fn baked_fuf(arch: &str, model: &ModelParams) -> Option<Fuf> {
         .join(format!("{arch}.py"));
     let carrier = crate::parse_python::parse_python_file(&std::fs::read_to_string(dsl).ok()?)
         .expect("carrier parses");
-    if carrier.vision {
+    if carrier.kind == crate::parse_python::CarrierKind::Vision {
         return None;
     }
     let mut program = crate::classify::carrier_program(&carrier).expect("carrier classifies");

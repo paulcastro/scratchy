@@ -177,6 +177,8 @@ pub struct RuntimeBindings {
     /// head reads. Shared storage; overwritten per forward. 16-byte placeholder on every arch
     /// but an MTP head.
     pub target_hidden: Buffer,
+    /// Declared inputs staged at their placed buffers and offsets before worker creation.
+    pub host_tensors: Vec<scratchy_tensors::GpuTensor<crate::metal_allocator::MetalHome>>,
     /// `[max_m, hidden]` model-dtype — projected vision embeddings for
     /// the multimodal splice. Shared storage; overwritten per forward
     /// (text-only batches leave it untouched). 16-byte placeholder on
@@ -364,12 +366,12 @@ impl RuntimeBindings {
             .expect("an int8 KV binding in the tape of a model whose KV codec is dense")
     }
 
-    /// Resolve a [`RuntimeBindingKind`] to the buffer the worker
-    /// should bake into the dispatch. Panics if a `KvCache*` layer index
+    /// Resolve a [`RuntimeBindingKind`] to the buffer and byte offset the worker
+    /// should bake into the dispatch. Panics if a layer or host-input index
     /// exceeds the held `Vec` length — that's a model-meta bug, not a
     /// data-driven failure mode.
-    pub fn buffer_for(&self, kind: RuntimeBindingKind) -> &Buffer {
-        match kind {
+    pub fn binding_for(&self, kind: RuntimeBindingKind) -> (Buffer, u64) {
+        let buffer = match kind {
             RuntimeBindingKind::InputIds => &self.input_ids,
             RuntimeBindingKind::Positions => &self.positions,
             RuntimeBindingKind::SlotMapping { layer } => &self.slot_mappings[self.group_of(layer)],
@@ -403,6 +405,9 @@ impl RuntimeBindings {
             RuntimeBindingKind::Pixels => &self.pixels,
             RuntimeBindingKind::VisionPosEmbeds => &self.vision_pos_embeds,
             RuntimeBindingKind::TargetHidden => &self.target_hidden,
+            RuntimeBindingKind::HostTensor(slot) => {
+                return self.host_tensors[slot as usize].home().binding();
+            }
             RuntimeBindingKind::MmEmbeds => &self.mm_embeds,
             RuntimeBindingKind::MmDstRows => &self.mm_dst_rows,
             RuntimeBindingKind::MropeCosSin => &self.mrope_cos_sin,
@@ -423,6 +428,7 @@ impl RuntimeBindings {
             RuntimeBindingKind::DraftRetained => &self.draft().retained,
             RuntimeBindingKind::DraftLaneParams => &self.draft().lane_params,
             RuntimeBindingKind::DraftOutputs(region) => self.draft().output(region),
-        }
+        };
+        (buffer.clone(), 0)
     }
 }

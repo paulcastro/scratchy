@@ -127,6 +127,13 @@ pub struct ModelEmission {
     pub items: TokenStream,
 }
 
+/// The shared compiler's view of a tensor carrier at emission.
+pub struct TensorCx<'a> {
+    pub arch: &'a str,
+    /// Sorted, unique registry names from the lowered graph.
+    pub ops: &'a [&'static str],
+}
+
 /// ⭐ HOW A TARGET STORES A MODEL'S KV CACHE — its choice of the shared KV codec fact
 /// ([`scratchy_ir::KvCodec`]), made once per build: dense, int8 codes wherever the codec takes the
 /// geometry at the heads the target's kernels code (`scratchy_ir::codec_for`), or float8 e4m3 at
@@ -143,6 +150,33 @@ pub trait TargetEmitter: Sync {
     /// The target's name: the value of the `scratchy_target` cfg its models crate compiles
     /// under, which emitted code gates its target's own items on.
     fn name(&self) -> &'static str;
+
+    /// Registry names this target has a lowering for, independent of carrier mode.
+    fn lowered_op_names(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// A target without a tensor player refuses the carrier by name.
+    fn tensor_player(&self, cx: &TensorCx<'_>) -> TokenStream {
+        let target = self.name();
+        let supported = self.lowered_op_names();
+        let missing = cx
+            .ops
+            .iter()
+            .copied()
+            .filter(|name| !supported.contains(name))
+            .collect::<Vec<_>>();
+        let mut message = format!("{target} has no tensor-forward player: {}", cx.arch);
+        if !missing.is_empty() {
+            use std::fmt::Write as _;
+            let _ = write!(
+                message,
+                " (ops with no {target} lowering: {})",
+                missing.join(", ")
+            );
+        }
+        quote::quote! { compile_error!(#message); }
+    }
 
     /// Refuses a build on a host that cannot compile for the target, before any model expands.
     fn check_host(&self) -> Result<(), String> {

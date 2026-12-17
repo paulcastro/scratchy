@@ -35,6 +35,7 @@ pub mod fuf;
 pub mod handoff;
 // The DSL front end: a `dsl/<arch>.py` carrier → `Ast`.
 pub mod quantization;
+use parse_python::CarrierKind;
 /// The front end, exposed for the `scratchy-forwards` build driver in
 /// scratchy-models.
 pub use parse_python::{PythonCarrier, parse_python_file};
@@ -437,6 +438,12 @@ impl CompileMode {
         apply_mm_splice: false,
         emit_arch_dispatch: false,
     };
+    const TENSOR: Self = Self {
+        prelude: classified::Prelude::Tensor,
+        apply_tp_lowering: false,
+        apply_mm_splice: false,
+        emit_arch_dispatch: false,
+    };
 }
 
 /// A carrier pipeline failure. [`CarrierError::Config`] carries the failing config's stem
@@ -479,10 +486,10 @@ pub fn compile_carrier(
     emitter: &dyn target::TargetEmitter,
 ) -> Result<proc_macro2::TokenStream, CarrierError> {
     let args = &ForwardArgs::from_carrier(&carrier);
-    let mode = if carrier.vision {
-        CompileMode::VISION
-    } else {
-        CompileMode::DECODER
+    let mode = match carrier.kind {
+        CarrierKind::Decoder => CompileMode::DECODER,
+        CarrierKind::Vision => CompileMode::VISION,
+        CarrierKind::Tensor => CompileMode::TENSOR,
     };
     let name_span = args.span;
     // ── Front end: classify ────────────────────────────────────────
@@ -492,7 +499,13 @@ pub fn compile_carrier(
     let classified = classify::carrier_program(&carrier)
         .map_err(|e| syn::Error::new(args.span, format!("classify: {e}")))
         .map_err(CarrierError::Arch)?;
-    let PythonCarrier { arch_name, .. } = carrier;
+    let PythonCarrier {
+        arch_name,
+        inputs,
+        kind,
+        ..
+    } = carrier;
+    let tensor = mode.prelude == classified::Prelude::Tensor;
 
     // `pixel_pack = path::to::fn` is OPTIONAL under VISION mode.
     // When unset, the trait's default `pixel_pack` (which delegates
@@ -509,7 +522,7 @@ pub fn compile_carrier(
     // DSL, which declares only the arch's MATH. Missing file → an arch
     // that declares nothing (every fact derivable), which is the
     // common case.
-    let spec = config::load_arch_json(models_dir)
+    let spec = config::load_arch_json_for(models_dir, Some(kind))
         .map_err(|e| {
             syn::Error::new(
                 name_span,
@@ -524,7 +537,9 @@ pub fn compile_carrier(
         // declared `Params` schema instead of the decoder's flat
         // top-level harvest.
         classified::Prelude::Vision => config::load_dir_vision(models_dir, &spec, scope, emitter),
-        _ => config::load_dir(models_dir, &spec, scope, emitter),
+        classified::Prelude::Decoder | classified::Prelude::Tensor => {
+            config::load_dir(models_dir, &spec, scope, emitter)
+        }
     }
     .map_err(|e| {
         // A refusal that belongs to ONE config rides the per-stem arm —
@@ -578,6 +593,8 @@ pub fn compile_carrier(
             )
         })
         .map_err(CarrierError::Arch)?;
+    let input_rows = hf_config::input_rows(&inputs, &spec.inputs)
+        .map_err(|why| CarrierError::Arch(syn::Error::new(name_span, why)))?;
 
     // Per-arch declarations (resolved with per-checkpoint drift in
     // `config::resolve_arch_spec`) flow to codegen through the
@@ -643,7 +660,31 @@ pub fn compile_carrier(
     // The arch's shapes: its typed program's trace, every local, weight and nested value at the
     // shape its type states, which rustc checked when this crate compiled (`typed_shapes`). They
     // are symbolic in the bounds, so one trace serves every model of the arch.
-    let inferred = typed_shapes::traced(&arch_name)
+    let inferred = typed_shapes::traced(&arch_name);
+    #[cfg(any(test, feature = "test-support"))]
+    let inferred = if tensor && inferred.is_none() {
+        let dir = models_dir
+            .parent()
+            .and_then(std::path::Path::parent)
+            .unwrap_or(models_dir);
+        let file = dir.join("dsl").join(format!("{arch_name}.py"));
+        let typed = std::fs::read_to_string(&file)
+            .map_err(|why| format!("{}: {why}", file.display()))
+            .and_then(|source| {
+                typed_bodies::typed_with_inputs(
+                    &classified,
+                    &source,
+                    &file.to_string_lossy(),
+                    &manifest,
+                    &Default::default(),
+                    &input_rows,
+                )
+            });
+        Some(typed.map_err(|why| CarrierError::Arch(syn::Error::new(name_span, why)))?)
+    } else {
+        inferred
+    };
+    let inferred = inferred
         .ok_or_else(|| {
             syn::Error::new(
                 args.span,
@@ -934,14 +975,43 @@ pub fn compile_carrier(
             // extern the body reads (a vision tower's `pixels` / `pos_embeds`, an MTP head's
             // `target_hidden`), every downstream `FufInput::Extern` referencing it rewired to
             // read its slot 0. No-op for a body that reads none.
-            rows_lowering::materialize_rows(&mut model_fuf);
+            if tensor {
+                rows_lowering::materialize_host_rows(&mut model_fuf, &input_rows);
+            } else {
+                rows_lowering::materialize_rows(&mut model_fuf);
+            }
 
             // The workload POINTS a tape-scheduled build compiles at: one
             // bucket per (num_tokens, sk_bucket).
-            let workloads = crate::workload::WorkloadPoints::grid(
-                &model_workloads(&args.workloads, model),
-                &args.sk_buckets,
-            );
+            let workloads = if tensor {
+                let mut bounds = model.bounds.clone();
+                let row_dim = &input_rows[0][0];
+                let requested = args.workloads.iter().copied();
+                let rows = if let Some(rows) = shape::eval_closed_dim(row_dim, &bounds) {
+                    vec![rows]
+                } else {
+                    requested
+                        .map(|n| {
+                            bounds.insert("num_tokens".into(), n);
+                            shape::eval_closed_dim(row_dim, &bounds)
+                                .filter(|&rows| rows == n)
+                                .ok_or_else(|| CarrierError::Config {
+                                    stem: model.source_stem.clone(),
+                                    source: syn::Error::new(
+                                        name_span,
+                                        "the first host input must declare the workload row extent",
+                                    ),
+                                })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                crate::workload::WorkloadPoints::grid(&rows, &[])
+            } else {
+                crate::workload::WorkloadPoints::grid(
+                    &model_workloads(&args.workloads, model),
+                    &args.sk_buckets,
+                )
+            };
 
             eprintln!(
                 "  scratchy · {variant:<30} · {tiles:>4} tiles · tp={tp:<1}",
@@ -964,6 +1034,45 @@ pub fn compile_carrier(
                 canon_stem,
             });
         }
+    }
+
+    if tensor {
+        let mut names = std::collections::BTreeSet::new();
+        for sm in &solved {
+            for wp in sm.workloads.iter() {
+                let bounds = codegen::bounds_for_wp(sm.model, *wp, sm.tp_world_size);
+                let m = u32::try_from(wp.num_tokens)
+                    .ok()
+                    .and_then(std::num::NonZeroU32::new)
+                    .ok_or_else(|| CarrierError::Config {
+                        stem: sm.model.source_stem.clone(),
+                        source: syn::Error::new(
+                            name_span,
+                            "tensor workload rows must fit in nonzero u32",
+                        ),
+                    })?;
+                let lowered = to_wavefront::lower_tensor_to_wavefront(
+                    &sm.fuf,
+                    sm.inferred,
+                    &bounds,
+                    sm.model,
+                    m.get(),
+                )
+                .map_err(|why| CarrierError::Config {
+                    stem: sm.model.source_stem.clone(),
+                    source: syn::Error::new(name_span, format!("tensor lowering: {why}")),
+                })?;
+                let graph = scratchy_subtile::subtile_ir::lower_region(
+                    &lowered.input,
+                    std::num::NonZeroU32::MAX,
+                );
+                names.extend(graph.nodes.iter().map(|node| node.op.name()));
+            }
+        }
+        return Ok(emitter.tensor_player(&target::TensorCx {
+            arch: &arch_name,
+            ops: &names.into_iter().collect::<Vec<_>>(),
+        }));
     }
 
     // Cross-variant forward-fn dedup. Key each variant by its

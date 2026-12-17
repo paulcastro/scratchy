@@ -17,6 +17,7 @@ use crate::classified::{
     WeightTable,
 };
 use crate::dim::{Dim, canonical_add, canonical_mul};
+use crate::parse_python::CarrierKind;
 
 pub type ClassifyResult<T> = Result<T, syn::Error>;
 
@@ -50,12 +51,13 @@ pub fn classify(ast: &ast::Ast) -> ClassifyResult<Program> {
 /// script types this program and the bake lowers it, and the bake reads each local's shape from the
 /// typed program's trace by its `LocalId`, so both must hold the same program.
 pub fn carrier_program(carrier: &crate::parse_python::PythonCarrier) -> ClassifyResult<Program> {
-    match carrier.vision {
-        true => classify_with(&carrier.ast, Prelude::Vision),
-        false => classify_with(
+    match carrier.kind {
+        CarrierKind::Vision => classify_with(&carrier.ast, Prelude::Vision),
+        CarrierKind::Decoder => classify_with(
             &crate::draft_capture::insert(&carrier.ast),
             Prelude::Decoder,
         ),
+        CarrierKind::Tensor => classify_tensor(&carrier.ast, &carrier.inputs),
     }
 }
 
@@ -65,8 +67,18 @@ pub fn carrier_program(carrier: &crate::parse_python::PythonCarrier) -> Classify
 /// `pixels`/`cu_seqlens`/etc. — and is otherwise inert: every
 /// downstream pass operates on the same `Program` shape.
 pub fn classify_with(ast: &ast::Ast, prelude: Prelude) -> ClassifyResult<Program> {
+    classify_inner(ast, prelude, &[])
+}
+
+/// Bind each declared host input to the extern at its parameter index.
+pub fn classify_tensor(ast: &ast::Ast, inputs: &[String]) -> ClassifyResult<Program> {
+    classify_inner(ast, Prelude::Tensor, inputs)
+}
+
+fn classify_inner(ast: &ast::Ast, prelude: Prelude, inputs: &[String]) -> ClassifyResult<Program> {
     let mut cx = Ctx {
         prelude,
+        inputs,
         ..Ctx::default()
     };
     let statements = cx.classify_stmts(&ast.statements)?;
@@ -84,7 +96,7 @@ pub fn classify_with(ast: &ast::Ast, prelude: Prelude) -> ClassifyResult<Program
 }
 
 #[derive(Default)]
-struct Ctx {
+struct Ctx<'a> {
     locals: LocalTable,
     weights: WeightTable,
     /// Name → most-recent LocalId for that name. Reflects straight-
@@ -92,6 +104,7 @@ struct Ctx {
     /// For-loops push their induction variable and pop it on exit.
     scope: HashMap<String, Vec<LocalId>>,
     prelude: Prelude,
+    inputs: &'a [String],
     /// DSL-authored reshape targets accumulated during classify; they
     /// flow into `Program::reshape_targets` keyed by the producing
     /// `LocalId`. See [`Ctx::classify_stmt`] for the
@@ -103,7 +116,7 @@ struct Ctx {
     split_widths: HashMap<LocalId, Dim>,
 }
 
-impl Ctx {
+impl Ctx<'_> {
     fn classify_stmts(&mut self, stmts: &[ast::Stmt]) -> ClassifyResult<Vec<Stmt>> {
         stmts.iter().map(|s| self.classify_stmt(s)).collect()
     }
@@ -567,6 +580,13 @@ impl Ctx {
         // parse-time warn; the issue has never arisen in practice.)
         if let Some(id) = self.lookup_local(ident) {
             return Ok(Expr::Local(id));
+        }
+        if let Some(slot) = self.inputs.iter().position(|param| param == &name) {
+            let slot = u32::try_from(slot).map_err(|e| syn::Error::new(ident.span(), e))?;
+            return Ok(Expr::Extern {
+                kind: ExternKind::HostTensor(slot),
+                index,
+            });
         }
         if let Some(kind) = ExternKind::from_name_for(&name, self.prelude) {
             return Ok(Expr::Extern { kind, index });
@@ -1075,7 +1095,7 @@ mod tests {
         // input — analogous to `input_ids` under the decoder prelude.
         // Classify must tag it as `ExternKind::Pixels`, not as a
         // weight ref.
-        let p = classify_vision_src("x = layer_norm(pixels, ln_q);");
+        let p = classify_vision_src("x = gemm(pixels, ln_q);");
         match &p.statements[0] {
             Stmt::Assign { value, .. } => match value {
                 Expr::Call { args, .. } => assert!(
@@ -1130,7 +1150,7 @@ mod tests {
         // weight-ref path and interns it as a single-segment weight
         // — observable as a non-zero weight count for a body that
         // only writes the would-be extern.
-        let p = classify_vision_src("x = layer_norm(input_ids, ln);");
+        let p = classify_vision_src("x = gemm(input_ids, ln);");
         match &p.statements[0] {
             Stmt::Assign { value, .. } => match value {
                 Expr::Call { args, .. } => match &args[0] {
@@ -1295,8 +1315,7 @@ mod tests {
         // Nesting would silently lose the target shape (no LocalId
         // to key reshape_targets on), so it must error at classify
         // time, not produce wrong code at codegen.
-        let err =
-            classify_err("y = layer_norm(reshape(hidden_states, [num_tokens, hidden_size]), ln);");
+        let err = classify_err("y = gemm(reshape(hidden_states, [num_tokens, hidden_size]), ln);");
         assert!(
             err.to_string().contains("top-level RHS of an assignment"),
             "expected top-level-RHS error, got: {err}"
@@ -1307,7 +1326,7 @@ mod tests {
     fn vision_externs_invisible_under_decoder_prelude() {
         // Mirror of the above: `pixels` does not exist under the
         // decoder prelude — it lands as a weight ref, not an extern.
-        let p = classify_src("x = layer_norm(pixels, ln);");
+        let p = classify_src("x = gemm(pixels, ln);");
         match &p.statements[0] {
             Stmt::Assign { value, .. } => match value {
                 Expr::Call { args, .. } => match &args[0] {

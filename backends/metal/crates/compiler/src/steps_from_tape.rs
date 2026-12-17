@@ -63,6 +63,8 @@ pub struct StepRefusal {
 /// What about an op (or the canonical) metal's step records cannot express.
 #[derive(Debug)]
 pub enum Refused {
+    /// A declared host source must carry its own extent, and a fixed source must not.
+    HostRowsExtent,
     NoFirstNorm,
     NoTapeStep,
     NoColour,
@@ -2204,8 +2206,39 @@ impl Recording<'_> {
                     Vec::new(),
                 )
             }
-            L::LoadRows { source, .. } => {
-                em(S::LoadRows(out()?, source), &[], &[out()?], Vec::new())
+            L::LoadRows {
+                source,
+                width,
+                rows,
+            } => {
+                use scratchy_ir::RowsExtern;
+                match (source, rows) {
+                    (RowsExtern::HostTensor(slot), Some(rows)) => {
+                        let out = out()?;
+                        em(
+                            S::LoadHostRows(
+                                out,
+                                st::HostInput(slot),
+                                st::ActivationWidth::of_cols(width),
+                                st::Rows(rows.len()),
+                            ),
+                            &[],
+                            &[out],
+                            Vec::new(),
+                        )
+                    }
+                    (
+                        RowsExtern::Pixels | RowsExtern::PosEmbeds | RowsExtern::TargetHidden,
+                        None,
+                    ) => em(S::LoadRows(out()?, source), &[], &[out()?], Vec::new()),
+                    (RowsExtern::HostTensor(_), None)
+                    | (
+                        RowsExtern::Pixels | RowsExtern::PosEmbeds | RowsExtern::TargetHidden,
+                        Some(_),
+                    ) => {
+                        return Err(canonical_refusal(Refused::HostRowsExtent));
+                    }
+                }
             }
             L::Elementwise(E::Gelu) => unary(&|i, o, w| S::Activation(i, o, w, Act::GeluTanh))?,
             L::Elementwise(E::QuickGelu) => {
