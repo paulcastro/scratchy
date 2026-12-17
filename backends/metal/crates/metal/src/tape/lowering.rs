@@ -6069,8 +6069,7 @@ fn lower_one(
         // tile; the synth path will subsume these at M=1 once the
         // matcher absorbs biases (P2).
         //
-        // Binding contract (matches `bias_add_<dtype>_specialized` in
-        // `elementwise.metal`):
+        // Binding contract (both BiasAdd variants in `elementwise.metal`):
         //   buffer(0) = input  [M, N]            T_act r
         //   buffer(1) = bias   [N]               T_act r
         //   buffer(2) = output [M, N]            T_act w
@@ -6079,21 +6078,32 @@ fn lower_one(
         // dense or MLX-affine (Qwen2 4bit ships one).
         I::MetalBiasAdd(Slot(in_slot), Slot(out_slot), LayerId(layer), NDim(n)) => {
             let (bias, which) = linear_bias(w)?;
+            let elements = eff_m * *n;
+            // Only a rounded-up grid needs a guard for the extra lanes.
+            let (f16, bf16, constants) = if elements.is_multiple_of(THREADS_PER_GROUP) {
+                (
+                    "bias_add_f16_specialized",
+                    "bias_add_bf16_specialized",
+                    vec![ConstantValue::uint(0, *n)],
+                )
+            } else {
+                (
+                    "bias_add_bounded_f16",
+                    "bias_add_bounded_bf16",
+                    vec![ConstantValue::uint(0, *n), ConstantValue::uint(9, elements)],
+                )
+            };
             LoweredCommand {
                 kernel: KernelId::BiasAdd,
                 library: "elementwise",
-                function: pick_specialized_symbol(
-                    "bias_add_f16_specialized",
-                    "bias_add_bf16_specialized",
-                    p.act_dtype(),
-                ),
-                constants: baked(vec![ConstantValue::uint(0, *n)]),
+                function: pick_specialized_symbol(f16, bf16, p.act_dtype()),
+                constants: baked(constants),
                 dispatch: {
                     // `eff_m * n` baseline (eff_m shrinks by the merge factor
                     // for the merger's post-reshape bias_adds); m_scaling
                     // keeps the FULL bucket_m so the runtime num_tokens
                     // rescale stays relative to the whole bucket.
-                    let mut d = DispatchShape::dispatch_1d(eff_m * *n, THREADS_PER_GROUP);
+                    let mut d = DispatchShape::dispatch_1d(elements, THREADS_PER_GROUP);
                     d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
@@ -13890,6 +13900,36 @@ mod tests {
             1,
         )
         .expect("lower")
+    }
+
+    #[test]
+    fn bias_add_selects_bounded_symbol_only_for_a_rounded_grid() {
+        for (rows, cols, symbol, constants) in [
+            (
+                2,
+                2,
+                "bias_add_bounded_bf16",
+                vec![ConstantValue::uint(0, 2), ConstantValue::uint(9, 4)],
+            ),
+            (
+                1,
+                256,
+                "bias_add_bf16_specialized",
+                vec![ConstantValue::uint(0, 256)],
+            ),
+        ] {
+            let step = MetalStep::MetalBiasAdd(Slot(2), Slot(3), LayerId(0), NDim(cols));
+            let cmds = lower_alone(&tp(), &step, rows);
+            let [cmd] = cmds.as_slice() else {
+                panic!("expected one BiasAdd command for {rows}x{cols}");
+            };
+            let cmd = cmd.lowered();
+            assert_eq!(cmd.kernel, KernelId::BiasAdd);
+            assert_eq!(cmd.function, symbol);
+            assert_eq!(cmd.constants, constants);
+            assert_eq!(cmd.dispatch.threadgroups, (1, 1, 1));
+            assert_eq!(cmd.dispatch.threads_per_threadgroup, (256, 1, 1));
+        }
     }
 
     /// The embed splice dispatches whole rows: a grid row per bucket row,

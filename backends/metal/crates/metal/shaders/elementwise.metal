@@ -68,10 +68,9 @@ SCRATCHY_KERNEL(concat_rows_bf16, concat_rows<bfloat>)
 
 // ── In-place residual add: residual += delta ────────────────────────────────
 //
-// The `KernelId::Add` lowering arm (`Instruction::Add`, interpreter/metal/
-// lowering.rs) binds buffer(0) = residual (in/out) + buffer(1) = delta and
-// dispatches token-parallel over `eff_m * width` exact threads (no bounds
-// guard needed — same dispatchThreads convention as `bias_add_*_specialized`).
+// The `KernelId::Add` lowering arm (`MetalStep::Add`, tape/lowering.rs)
+// binds buffer(0) = residual (in/out) + buffer(1) = delta and rounds
+// `eff_m * width` up to whole 256-thread groups. This kernel has no bounds guard.
 // No constants. First exercised by the Qwen3.5-VL vision tower — the text
 // path fuses its residual into `FusedAddRmsNorm`, so the standalone add never
 // reached metal before.
@@ -141,6 +140,24 @@ template <typename T>
 
 SCRATCHY_KERNEL(bias_add_f16_specialized, bias_add<half>)
 SCRATCHY_KERNEL(bias_add_bf16_specialized, bias_add<bfloat>)
+
+#if defined(SCRATCHY_CONSTANT_0) && defined(SCRATCHY_CONSTANT_9)
+SCRATCHY_CONSTANT(uint, BIAS_ADD_N, 9);
+
+template <typename T>
+[[kernel]] void bias_add_bounded(
+    device const T* input [[buffer(0)]],
+    device const T* bias [[buffer(1)]],
+    device T* out [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= BIAS_ADD_N) return;
+    out[gid] = input[gid] + bias[gid % BIAS_ADD_NUM_COLS];
+}
+#endif
+
+SCRATCHY_KERNEL(bias_add_bounded_f16, bias_add_bounded<half>)
+SCRATCHY_KERNEL(bias_add_bounded_bf16, bias_add_bounded<bfloat>)
 
 // Specialized ScalarMul: out = in * SCALE, the scale and the element count
 // compiled in (`ScalarMulConstants`, slots 2 / 3). Used by the

@@ -176,9 +176,9 @@ pub enum KernelId {
     /// Singleton claim used by `MetalBiasAddImpl` for Qwen2/Qwen2.5
     /// (and any other) QKV biases that the synth megakernel doesn't
     /// absorb at the current bucket M (e.g. M ≥ 2 prefill where the
-    /// solver's cost CSV picks unfused). Maps to
-    /// `bias_add_{f16,bf16}_specialized` in `elementwise.metallib`;
-    /// `num_cols` rides on `function_constant(0)`.
+    /// solver's cost CSV picks unfused). Uses `bias_add_{f16,bf16}_specialized`
+    /// for an aligned grid and `bias_add_bounded_{f16,bf16}` otherwise.
+    /// Slot 0 holds the row width; the bounded variants also take the element count at slot 9.
     BiasAdd,
     /// Static reshape: rebinds a slot to a fresh logical shape; does
     /// not touch device memory. Lowering treats this as a metadata
