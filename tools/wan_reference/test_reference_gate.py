@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU checks for the Wan table recipes and shared reference gate."""
 
+import ast
 import json
 import shutil
 import sys
@@ -254,6 +255,239 @@ class Umt5GateTests(unittest.TestCase):
             (draft / "configs/umt5/arch.json").write_text(json.dumps(arch), encoding="utf-8")
             report, passed = self._evaluate(gate.Options("umt5", 1770, False, None), repo)
         self.assertFalse(passed, report)
+        self.assertGreater(report["rel_err"], gate.THRESHOLD)
+
+
+class WanDitGateTests(unittest.TestCase):
+    """The wan-dit reference gate end to end, on the committed draft files."""
+
+    def _evaluate(self, options: gate.Options, repo: Path | None = None) -> tuple[gate.GateReport, bool]:
+        return gate.evaluate(gate.resolve_files("wan-dit", repo or gate.REPO), options, gate.CHECKS["wan-dit"])
+
+    def test_gate_passes_at_every_seed_and_names_the_compared_tensor(self) -> None:
+        for seed in (1770, 42):
+            with self.subTest(seed=seed):
+                report, passed = self._evaluate(gate.Options("wan-dit", seed, False, None))
+                self.assertTrue(passed, report)
+                self.assertEqual(report["compared"], {"velocity": {"shape": [45, 64], "numel": 2880}})
+                self.assertLessEqual(report["rel_err"], gate.THRESHOLD)
+                self.assertNotIn("dtype_checks", report)
+
+    def test_small_magnitude_passes_and_reruns_are_identical(self) -> None:
+        options = gate.Options("wan-dit", 1770, True, None)
+        first, passed = self._evaluate(options)
+        self.assertTrue(passed, first)
+        second, passed = self._evaluate(options)
+        self.assertTrue(passed, second)
+        self.assertEqual(first, second)
+
+    def _staged_repo(self, temp: str, source: str) -> Path:
+        """A temp repo holding one edited wan-dit carrier over the committed configs."""
+        repo = Path(temp)
+        draft = repo / "tools/wan_reference"
+        (draft / "dsl").mkdir(parents=True)
+        (draft / "configs/wan-dit").mkdir(parents=True)
+        (draft / "dsl/wan-dit.py").write_text(source, encoding="utf-8")
+        real = gate.REPO / "tools/wan_reference"
+        for name in ("wan-dit-parity-tiny.json", "arch.json"):
+            shutil.copy(real / f"configs/wan-dit/{name}", draft / f"configs/wan-dit/{name}")
+        return repo
+
+    def _wan_dit_source(self) -> str:
+        return (gate.REPO / "tools/wan_reference/dsl/wan-dit.py").read_text(encoding="utf-8")
+
+    def test_eps_perturbation_fails_at_small_magnitude(self) -> None:
+        # The eps bump only shows once the norms' variance is scaled down; at the
+        # default magnitude it stays under the threshold, which the plan assigns to
+        # the small-magnitude fixture.
+        report, passed = self._evaluate(gate.Options("wan-dit", 1770, True, "eps"))
+        self.assertFalse(passed)
+        self.assertGreater(report["rel_err"], gate.THRESHOLD)
+
+    def test_mixed_passes_with_every_dtype_check(self) -> None:
+        report, passed = self._evaluate(gate.Options("wan-dit", 1770, False, None, mixed=True))
+        self.assertTrue(passed, report)
+        self.assertLessEqual(report["rel_err"], gate.MIXED_THRESHOLD)
+        self.assertEqual(report["threshold"], gate.MIXED_THRESHOLD)
+        checks = report["dtype_checks"]
+        for name, check in checks.items():
+            self.assertTrue(check["ok"], (name, check))
+            if "expected" in check:
+                self.assertEqual(check["checked"], check["expected"], name)
+
+    def test_mixed_missing_residual_casts_fail_the_dtype_checks(self) -> None:
+        # Removing both gated-residual casts must fail --mixed even though the declared
+        # carried element narrows x implicitly and the velocity survives: the records
+        # carry the ops' own dtypes and the cast counts are exact.
+        source = self._wan_dit_source()
+        source = source.replace(
+            "x = cast(add(row_mul(a, gate1), x), bf16)", "x = add(row_mul(a, gate1), x)"
+        )
+        source = source.replace(
+            "x = cast(add(row_mul(f, gate2), x), bf16)", "x = add(row_mul(f, gate2), x)"
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self._staged_repo(temp, source)
+            report, passed = self._evaluate(gate.Options("wan-dit", 1770, False, None, mixed=True), repo)
+        self.assertFalse(passed, report)
+        checks = report["dtype_checks"]
+        self.assertIn(
+            "expected 4 records, found 0", checks["residual_results_bfloat16_after_cast"]["failures"]
+        )
+        carried = checks["carried_x_bfloat16"]
+        self.assertIn("expected 3 records, found 7", carried["failures"])
+        self.assertTrue(any("x is torch.float32" in failure for failure in carried["failures"]), carried)
+
+    def test_mixed_missing_temb_cast_fails_the_dtype_checks(self) -> None:
+        # temb must be narrowed exactly once, where diffusers rounds it (:344); deleting
+        # that cast leaves temb f32 through the time projection and the final modulation,
+        # and the velocity alone stays within 1e-2 — the temb cast count catches it.
+        source = "\n".join(
+            line for line in self._wan_dit_source().splitlines() if "temb = cast(temb, bf16)" not in line
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self._staged_repo(temp, source)
+            report, passed = self._evaluate(gate.Options("wan-dit", 1770, False, None, mixed=True), repo)
+        self.assertFalse(passed, report)
+        temb = report["dtype_checks"]["temb_bfloat16_after_cast"]
+        self.assertIn("expected 1 records, found 0", temb["failures"])
+
+    def test_p3_b_form_parses_and_passes_mixed(self) -> None:
+        # The P3-B lines are the alternative form: with every A line replaced by the
+        # B comment beneath it, the carrier parses and passes --mixed too.
+        source = self._p3_b_source()
+        ast.parse(source)
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self._staged_repo(temp, source)
+            report, passed = self._evaluate(gate.Options("wan-dit", 1770, False, None, mixed=True), repo)
+        self.assertTrue(passed, report)
+        self.assertTrue(all(check["ok"] for check in report["dtype_checks"].values()), report["dtype_checks"])
+
+    def _p3_b_source(self) -> str:
+        lines = self._wan_dit_source().splitlines()
+        out = []
+        for line in lines:
+            stripped = line.strip()
+            if stripped.startswith("# P3 B: "):
+                out[-1] = line[: len(line) - len(line.lstrip())] + stripped[len("# P3 B: ") :]
+            else:
+                out.append(line)
+        return "\n".join(out) + "\n"
+
+    def test_mixed_adaln_bf16_fails_the_dtype_assertion_and_exceeds_the_mixed_error(self) -> None:
+        mixed, _ = self._evaluate(gate.Options("wan-dit", 1770, False, None, mixed=True))
+        report, passed = self._evaluate(
+            gate.Options("wan-dit", 1770, False, None, mixed=True, adaln_elem="bf16")
+        )
+        self.assertFalse(passed, report)
+        failures = [f for check in report["dtype_checks"].values() for f in check["failures"]]
+        self.assertIn("mod is torch.bfloat16", failures)
+        self.assertGreater(report["rel_err"], mixed["rel_err"])
+        self.assertGreater(report["rel_err"], gate.MIXED_THRESHOLD)
+
+    def test_mixed_elem_flip_t_freq_fails(self) -> None:
+        # Narrowing the t_freq input declaration rounds the time frequencies before the
+        # f32 time embedder can see them; the input record catches it by name even when
+        # the gemm promotes the result back to f32.
+        report, passed = self._evaluate(
+            gate.Options("wan-dit", 1770, False, None, mixed=True, elem_flip="t_freq")
+        )
+        self.assertFalse(passed, report)
+        self.assertFalse(report["dtype_checks"]["t_freq_float32"]["ok"])
+        self.assertIn("t_freq is torch.bfloat16", report["dtype_checks"]["t_freq_float32"]["failures"])
+
+    def test_mixed_elem_flip_time_embedder_fails(self) -> None:
+        # The flag is a literal one-key manifest edit: only elements.time_embedder
+        # narrows, so the weights execute at bf16 while promotion keeps the temb gemm
+        # outputs f32 — the weight-declaration check catches it by name.
+        report, passed = self._evaluate(
+            gate.Options("wan-dit", 1770, False, None, mixed=True, elem_flip="time_embedder")
+        )
+        self.assertFalse(passed, report)
+        weights = report["dtype_checks"]["time_embedder_weights_float32"]
+        self.assertFalse(weights["ok"], weights)
+        self.assertIn("time_embedder is torch.bfloat16", weights["failures"])
+
+    def test_mixed_one_key_time_embedder_flip_fails_by_name(self) -> None:
+        # The round-4 report's probe D: a literal arch.json edit narrowing only
+        # elements.time_embedder, at small magnitude and seed 1, where the velocity
+        # error (8.2e-4) stays under the 1e-3 threshold — the named weight check is
+        # the gate, not the number.
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self._staged_repo(temp, self._wan_dit_source())
+            arch_path = repo / "tools/wan_reference/configs/wan-dit/arch.json"
+            arch = json.loads(arch_path.read_text(encoding="utf-8"))
+            arch["elements"]["time_embedder"] = "bf16"
+            arch_path.write_text(json.dumps(arch), encoding="utf-8")
+            report, passed = self._evaluate(gate.Options("wan-dit", 1, True, None, mixed=True), repo)
+        self.assertFalse(passed, report)
+        weights = report["dtype_checks"]["time_embedder_weights_float32"]
+        self.assertFalse(weights["ok"], weights)
+        self.assertIn("time_embedder is torch.bfloat16", weights["failures"])
+        self.assertLessEqual(report["rel_err"], gate.MIXED_THRESHOLD)
+
+    def test_mixed_in_carrier_t_freq_cast_fails_by_name(self) -> None:
+        # The round-4 report's probe B: an explicit t_freq narrowing inside the carrier,
+        # after the input record and before the first time-embedder gemm, leaves every
+        # named value f32 at small magnitude (the velocity is bit-equal) — the gemm's
+        # call-time input check is the gate, not the number.
+        source = self._wan_dit_source().replace(
+            "def wan_dit(latent, text, t_freq, freqs):\n",
+            "def wan_dit(latent, text, t_freq, freqs):\n    t_freq = cast(t_freq, bf16)\n",
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self._staged_repo(temp, source)
+            report, passed = self._evaluate(gate.Options("wan-dit", 1770, True, None, mixed=True), repo)
+        self.assertFalse(passed, report)
+        gemm = report["dtype_checks"]["time_embedder_gemm_input_float32"]
+        self.assertFalse(gemm["ok"], gemm)
+        self.assertIn("time_embedder_gemm_input is torch.bfloat16", gemm["failures"])
+        self.assertLessEqual(report["rel_err"], gate.MIXED_THRESHOLD)
+
+    def test_mixed_reordered_patch_gemm_passes(self) -> None:
+        # The time-embedder gemm is identified by its weight object, not call order:
+        # moving the unchanged patch-embedding gemm ahead of the time embedder must
+        # leave every check green (the round-5 harness detail).
+        source = self._wan_dit_source()
+        patch_line = "    x = bias_add(gemm(latent, patch_embedding), patch_embedding.bias)"
+        moved = [line for line in source.splitlines() if line.startswith(patch_line)]
+        self.assertEqual(len(moved), 1)
+        source = "\n".join(line for line in source.splitlines() if not line.startswith(patch_line))
+        first_temb = "    temb = bias_add(gemm(t_freq, time_embedder.linear_in)"
+        self.assertIn(first_temb, source)
+        source = source.replace(first_temb, moved[0] + "\n" + first_temb, 1)
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self._staged_repo(temp, source)
+            report, passed = self._evaluate(gate.Options("wan-dit", 1770, True, None, mixed=True), repo)
+        self.assertTrue(passed, report)
+        self.assertTrue(all(check["ok"] for check in report["dtype_checks"].values()), report["dtype_checks"])
+
+    def test_elem_flip_needs_mixed(self) -> None:
+        report, passed = self._evaluate(gate.Options("wan-dit", 1770, False, None, elem_flip="t_freq"))
+        self.assertFalse(passed)
+        self.assertIn("--elem-flip needs --mixed", report["error"])
+
+    def test_adaln_elem_needs_mixed(self) -> None:
+        report, passed = self._evaluate(gate.Options("wan-dit", 1770, False, None, adaln_elem="bf16"))
+        self.assertFalse(passed)
+        self.assertIn("--adaln-elem needs --mixed", report["error"])
+
+    def test_rope_pairing_halves_fails(self) -> None:
+        report, passed = self._evaluate(gate.Options("wan-dit", 1770, False, None, rope_pairing="halves"))
+        self.assertFalse(passed, report)
+        self.assertGreater(report["rel_err"], gate.THRESHOLD)
+
+    def test_zeroed_velocity_fails(self) -> None:
+        # The compared tensor is named with its shape and numel, so a vacuous pass
+        # cannot hide behind a wrong output: zero the velocity and the gate must fall.
+        source = self._wan_dit_source().replace(
+            "return velocity", "velocity = sub(velocity, velocity)\n    return velocity"
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self._staged_repo(temp, source)
+            report, passed = self._evaluate(gate.Options("wan-dit", 1770, False, None), repo)
+        self.assertFalse(passed, report)
+        self.assertEqual(report["compared"]["velocity"]["numel"], 2880)
         self.assertGreater(report["rel_err"], gate.THRESHOLD)
 
 

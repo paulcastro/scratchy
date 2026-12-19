@@ -1,0 +1,89 @@
+{
+  "_comment": "wan-dit, the Wan2.1 denoiser. The config stays verbatim (checkpoint names: num_layers, attention_head_dim, eps); config_aliases expose the DSL names the carrier reads — without layer_norm_eps<-eps the norm eps falls back to the shims' 1e-6 default and the checkpoint's is 1e-6, but the alias keeps the --perturb eps negative control honest. Activations are bf16, never f16, per #1769 item 7. Declared inputs (#1770 Model row): latent [frames, grid_h, grid_w, patch_dim] rows of one 1x2x2 patch of 16 channels with columns ordered (dy, dx, channel); text [text_len, text_dim] rows; t_freq [1, freq_dim] f32 (diffusers keeps the time embedder in fp32, _keep_in_fp32_modules, and its output is narrowed once where the forward rounds it, transformer_wan.py:344); freqs [frames, grid_h, grid_w, rope_half] f32 angles (bound, read in place). The elements map is per value: inputs and weights at their declared elements (the env casts them there) — t_freq and the time embedder f32 islands as diffusers' loader keeps them, with temb's entry stating the time-embedder output values' element before their single narrowing, the adaLN rows f32 (widened at the scale_shift_table add, diffusers' `scale_shift_table + temb.float()`), the norm centring and outputs f32 before their casts (FP32LayerNorm over x.float(); modulated_norm owns the centring), norm2 an f32 island (diffusers keeps norm1/norm2/norm3 and the tables in fp32, _keep_in_fp32_modules), and the carried x bf16 (diffusers' type_as at :488, :490, :498, :502 — the env rounds x back at every assignment). rope_pairing is interleaved (adjacent pairs, transformer_wan.py:109-118); the vision kernels' halves pairing is the wrong one for Wan. patch_embedding's conv weight is reordered to (dy, dx, channel) at load so the latent keeps proj_out's layout through the loop (transformer_wan.py:726-727).",
+  "config_aliases": {
+    "num_hidden_layers": "num_layers",
+    "head_dim": "attention_head_dim",
+    "layer_norm_eps": "eps"
+  },
+  "params": [
+    {
+      "name": "hidden_size",
+      "expr": "num_attention_heads * attention_head_dim"
+    },
+    {
+      "name": "hidden2",
+      "expr": "hidden_size + hidden_size"
+    },
+    {
+      "name": "hidden3",
+      "expr": "hidden_size + hidden2"
+    },
+    {
+      "name": "hidden4",
+      "expr": "hidden_size + hidden3"
+    },
+    {
+      "name": "hidden5",
+      "expr": "hidden_size + hidden4"
+    }
+  ],
+  "scale_dtype": "bf16",
+  "element": "bf16",
+  "inputs": {
+    "latent": {
+      "shape": ["frames", "grid_h", "grid_w", "patch_dim"],
+      "kind": "rows"
+    },
+    "text": {
+      "shape": ["text_len", "text_dim"],
+      "kind": "rows"
+    },
+    "t_freq": {
+      "shape": [1, "freq_dim"],
+      "kind": "rows"
+    },
+    "freqs": {
+      "shape": ["frames", "grid_h", "grid_w", "rope_half"],
+      "kind": "bound",
+      "element": "f32"
+    }
+  },
+  "elements": {
+    "latent": "bf16",
+    "text": "bf16",
+    "t_freq": "f32",
+    "freqs": "f32",
+    "time_embedder": "f32",
+    "temb": "f32",
+    "x": "bf16",
+    "mod": "f32",
+    "shift1": "f32",
+    "scale1": "f32",
+    "gate1": "f32",
+    "shift2": "f32",
+    "scale2": "f32",
+    "gate2": "f32",
+    "shift": "f32",
+    "scale": "f32",
+    "scale_shift_table": "f32",
+    "scale_shift_table_out": "f32",
+    "norm2": "f32"
+  },
+  "rope_pairing": "interleaved",
+  "safetensors_layout": {
+    "root": "",
+    "layered_subpath": "blocks"
+  },
+  "fingerprint": "attn1.to_q",
+  "weight_leaf_renames": {
+    "time_embedder": "condition_embedder.time_embedder",
+    "time_proj": "condition_embedder.time_proj",
+    "text_embedder": "condition_embedder.text_embedder",
+    "linear_in": "linear_1",
+    "linear_out": "linear_2",
+    "to_out": "to_out.0",
+    "ffn.proj_in": "ffn.net.0.proj",
+    "ffn.proj_out": "ffn.net.2",
+    "scale_shift_table_out": "scale_shift_table"
+  }
+}

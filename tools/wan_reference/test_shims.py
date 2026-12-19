@@ -199,6 +199,19 @@ class ShimTests(unittest.TestCase):
         want = F.scaled_dot_product_attention(sh(q), sh(k), sh(v)).transpose(0, 1).reshape(n, -1)
         self.close(env["a"], want)
 
+    def test_attention_3_args_reads_v_head_width(self):
+        # V carries its own head width (Vd != Hd) beside S != N, as the oracle's
+        # paged form and native SDPA both allow (#1769 §4's separately declared Vd).
+        n, s, heads, dq, dv = 6, 11, 2, 8, 4
+        q = torch.randn(n, heads * dq)
+        k = torch.randn(s, heads * dq)
+        v = torch.randn(s, heads * dv)
+        env = run("a = attention(q, k, v)\n", bounds={"num_attention_heads": heads}, inputs={"q": q, "k": k, "v": v})
+        sh = lambda t: t.view(-1, heads, t.shape[-1] // heads).transpose(0, 1)
+        want = F.scaled_dot_product_attention(sh(q), sh(k), sh(v)).transpose(0, 1).reshape(n, -1)
+        self.assertEqual(env["a"].shape, (n, heads * dv))
+        self.close(env["a"], want)
+
     def test_oracle_attention_cannot_read_k_rows(self):
         n, s, heads, hd = 6, 11, 2, 8
         q, k, v = torch.randn(n, heads * hd), torch.randn(s, heads * hd), torch.randn(s, heads * hd)

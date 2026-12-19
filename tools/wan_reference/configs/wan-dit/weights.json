@@ -1,0 +1,92 @@
+{
+  "_comment": "DSL weight shapes in gemm orientation ([K, N] for gemm, a row for norms). patch_embedding is a conv weight on disk [hidden_size, in_channels, patch_t, patch_h, patch_w]; it is reordered at load to (dy, dx, channel) — [patch_t * patch_h * patch_w * in_channels, hidden_size] — so the latent keeps proj_out's layout through the loop (transformer_wan.py:726-727). scale_shift_table_out is declared hidden_size + hidden_size, matching the final split. The per-layer scale_shift_table rows are 6 * hidden_size (shift1, scale1, gate1, shift2, scale2, gate2).",
+  "time_embedder.linear_in": [
+    "freq_dim",
+    "hidden_size"
+  ],
+  "time_embedder.linear_out": [
+    "hidden_size",
+    "hidden_size"
+  ],
+  "time_proj": [
+    "hidden_size",
+    "6 * hidden_size"
+  ],
+  "text_embedder.linear_in": [
+    "text_dim",
+    "hidden_size"
+  ],
+  "text_embedder.linear_out": [
+    "hidden_size",
+    "hidden_size"
+  ],
+  "patch_embedding": [
+    "patch_t * patch_h * patch_w * in_channels",
+    "hidden_size"
+  ],
+  "scale_shift_table": [
+    "6 * hidden_size"
+  ],
+  "attn1.to_q": [
+    "hidden_size",
+    "hidden_size"
+  ],
+  "attn1.to_k": [
+    "hidden_size",
+    "hidden_size"
+  ],
+  "attn1.to_v": [
+    "hidden_size",
+    "hidden_size"
+  ],
+  "attn1.to_out": [
+    "hidden_size",
+    "hidden_size"
+  ],
+  "attn1.norm_q": [
+    "hidden_size"
+  ],
+  "attn1.norm_k": [
+    "hidden_size"
+  ],
+  "norm2": [
+    "hidden_size"
+  ],
+  "attn2.to_q": [
+    "hidden_size",
+    "hidden_size"
+  ],
+  "attn2.to_k": [
+    "hidden_size",
+    "hidden_size"
+  ],
+  "attn2.to_v": [
+    "hidden_size",
+    "hidden_size"
+  ],
+  "attn2.to_out": [
+    "hidden_size",
+    "hidden_size"
+  ],
+  "attn2.norm_q": [
+    "hidden_size"
+  ],
+  "attn2.norm_k": [
+    "hidden_size"
+  ],
+  "ffn.proj_in": [
+    "hidden_size",
+    "ffn_dim"
+  ],
+  "ffn.proj_out": [
+    "ffn_dim",
+    "hidden_size"
+  ],
+  "scale_shift_table_out": [
+    "hidden_size + hidden_size"
+  ],
+  "proj_out": [
+    "hidden_size",
+    "out_channels * patch_t * patch_h * patch_w"
+  ]
+}
