@@ -1,0 +1,7 @@
+# Direct pins for the Wan reference env (G-ENV). Full resolution: uv.lock.
+torch==2.12.0
+diffusers==0.43.0
+transformers==5.27.1
+safetensors
+numpy
+sentencepiece

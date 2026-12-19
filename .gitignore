@@ -34,3 +34,4 @@ flamegraph.svg.gz
 __pycache__/
 .pr-ab-*/
 target-metal-check/
+tools/wan_reference/.venv/
