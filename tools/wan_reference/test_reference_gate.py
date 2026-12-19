@@ -2,6 +2,7 @@
 """CPU checks for the Wan table recipes and shared reference gate."""
 
 import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -215,6 +216,45 @@ class GateTests(unittest.TestCase):
     def test_relative_error_is_maximum_error_over_maximum_reference(self) -> None:
         actual, expected = torch.tensor([2.0, 3.0]), torch.tensor([0.0, 4.0])
         self.assertEqual(gate.relative_error(actual, expected), 0.5)
+
+
+class Umt5GateTests(unittest.TestCase):
+    """The umt5 reference gate end to end, on the committed draft files."""
+
+    def _evaluate(self, options: gate.Options, repo: Path | None = None) -> tuple[gate.GateReport, bool]:
+        return gate.evaluate(gate.resolve_files("umt5", repo or gate.REPO), options, gate.CHECKS["umt5"])
+
+    def test_gate_passes_at_every_seed_and_names_the_compared_tensor(self) -> None:
+        for seed in (1770, 42):
+            with self.subTest(seed=seed):
+                report, passed = self._evaluate(gate.Options("umt5", seed, False, None))
+                self.assertTrue(passed, report)
+                self.assertEqual(report["compared"], {"last_hidden_state": {"shape": [70, 24], "numel": 1680}})
+                self.assertLessEqual(report["rel_err"], gate.THRESHOLD)
+
+    def test_small_magnitude_passes_but_eps_perturbation_fails(self) -> None:
+        report, passed = self._evaluate(gate.Options("umt5", 1770, True, None))
+        self.assertTrue(passed, report)
+        report, passed = self._evaluate(gate.Options("umt5", 1770, True, "eps"))
+        self.assertFalse(passed)
+        self.assertGreater(report["rel_err"], gate.THRESHOLD)
+
+    def test_swapped_ff_gate_and_up_weights_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+            draft = repo / "tools/wan_reference"
+            real = gate.REPO / "tools/wan_reference"
+            (draft / "dsl").mkdir(parents=True)
+            (draft / "configs/umt5").mkdir(parents=True)
+            shutil.copy(real / "dsl/umt5.py", draft / "dsl/umt5.py")
+            shutil.copy(real / "configs/umt5/umt5-parity-tiny.json", draft / "configs/umt5")
+            arch = json.loads((real / "configs/umt5/arch.json").read_text(encoding="utf-8"))
+            renames = arch["weight_leaf_renames"]
+            renames["ff.gate"], renames["ff.up"] = renames["ff.up"], renames["ff.gate"]
+            (draft / "configs/umt5/arch.json").write_text(json.dumps(arch), encoding="utf-8")
+            report, passed = self._evaluate(gate.Options("umt5", 1770, False, None), repo)
+        self.assertFalse(passed, report)
+        self.assertGreater(report["rel_err"], gate.THRESHOLD)
 
 
 if __name__ == "__main__":

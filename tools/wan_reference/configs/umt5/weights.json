@@ -1,0 +1,47 @@
+{
+  "shared": [
+    "vocab_size",
+    "d_model"
+  ],
+  "attn_norm": [
+    "d_model"
+  ],
+  "attn.q": [
+    "d_model",
+    "num_heads * d_kv"
+  ],
+  "attn.k": [
+    "d_model",
+    "num_heads * d_kv"
+  ],
+  "attn.v": [
+    "d_model",
+    "num_heads * d_kv"
+  ],
+  "attn.o": [
+    "num_heads * d_kv",
+    "d_model"
+  ],
+  "attn.relative_attention_bias": [
+    "relative_attention_num_buckets",
+    "num_heads"
+  ],
+  "ff_norm": [
+    "d_model"
+  ],
+  "ff.gate": [
+    "d_model",
+    "d_ff"
+  ],
+  "ff.up": [
+    "d_model",
+    "d_ff"
+  ],
+  "ff.down": [
+    "d_ff",
+    "d_model"
+  ],
+  "final_layer_norm": [
+    "d_model"
+  ]
+}

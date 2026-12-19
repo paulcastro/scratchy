@@ -1,0 +1,35 @@
+{
+  "_comment": "umT5, the Wan2.1 text encoder. The config stays verbatim (checkpoint names: d_model, num_layers, num_heads, d_kv, d_ff, layer_norm_epsilon); config_aliases expose the DSL names the carrier reads — without layer_norm_eps<-layer_norm_epsilon the eps falls back to 1e-5 and the checkpoint's is 1e-6. Activations are bf16 (never f16), per #1769 item 7; the softmax scale is read from the scalars, so attention_multiplier defaults to 1 (umT5 folds the relative bias into the scores and does not scale the dot product). Declared input: input_ids (#1770 Model row).",
+  "config_aliases": {
+    "hidden_size": "d_model",
+    "num_hidden_layers": "num_layers",
+    "num_attention_heads": "num_heads",
+    "head_dim": "d_kv",
+    "intermediate_size": "d_ff",
+    "layer_norm_eps": "layer_norm_epsilon"
+  },
+  "scalar_defaults": {
+    "attention_multiplier": 1.0
+  },
+  "scale_dtype": "bf16",
+  "element": "bf16",
+  "inputs": [
+    "input_ids"
+  ],
+  "safetensors_layout": {
+    "root": "encoder",
+    "layered_subpath": "block"
+  },
+  "fingerprint": "attn.q",
+  "top_level_weights": [
+    "shared"
+  ],
+  "weight_leaf_renames": {
+    "attn": "layer.0.SelfAttention",
+    "attn_norm": "layer.0.layer_norm",
+    "ff.gate": "layer.1.DenseReluDense.wi_0",
+    "ff.up": "layer.1.DenseReluDense.wi_1",
+    "ff.down": "layer.1.DenseReluDense.wo",
+    "ff_norm": "layer.1.layer_norm"
+  }
+}

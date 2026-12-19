@@ -86,6 +86,15 @@ def read_json(path: Path) -> dict[str, Json]:
     return data
 
 
+def aliased_bounds(config: Mapping[str, Json], arch_path: Path) -> dict[str, Json]:
+    """Config values under the carrier's DSL names; an explicit standard name wins."""
+    bounds = dict(config)
+    for dsl_name, checkpoint_name in read_json(arch_path).get("config_aliases", {}).items():
+        if dsl_name not in bounds and checkpoint_name in bounds:
+            bounds[dsl_name] = bounds[checkpoint_name]
+    return bounds
+
+
 @contextmanager
 def cpu_reference_precision() -> Iterator[None]:
     """Keep diffusers' Wan RoPE construction on its f64 path on every CPU host."""
@@ -237,6 +246,48 @@ def relative_error(actual: torch.Tensor, reference: torch.Tensor) -> float:
     return error / scale if scale else (math.inf if error else 0.0)
 
 
+UMT5_TOKENS: Final = 70  # Past the relative-bucket boundaries: 8 exact buckets, the log term to 128.
+SMALL_MAGNITUDE_SCALE: Final = 1e-2  # Seeded N(0,1) embeddings reach mean(x²) ≈ 1e-4, so eps shows.
+
+
+def umt5_weight_bindings(layers: int) -> tuple[WeightBinding, ...]:
+    return (
+        WeightBinding("shared"),
+        WeightBinding("attn_norm", layers=layers),
+        WeightBinding("attn.q", layers=layers),
+        WeightBinding("attn.k", layers=layers),
+        WeightBinding("attn.v", layers=layers),
+        WeightBinding("attn.o", layers=layers),
+        WeightBinding("attn.relative_attention_bias", layers=layers),
+        WeightBinding("ff_norm", layers=layers),
+        WeightBinding("ff.gate", layers=layers),
+        WeightBinding("ff.up", layers=layers),
+        WeightBinding("ff.down", layers=layers),
+        WeightBinding("final_layer_norm"),
+    )
+
+
+def _umt5_check(files: CarrierFiles, options: Options) -> Comparison:
+    """IS-1 for the text encoder: the DSL's [T, D] rows vs transformers' [1, T, D]."""
+    config = read_json(files.config)
+    model = build_reference("umt5", files.config, options.seed)
+    if options.small_magnitude:
+        with torch.no_grad():
+            for parameter in model.parameters():
+                parameter.mul_(SMALL_MAGNITUDE_SCALE)
+    weights = map_weights(model, files.arch, umt5_weight_bindings(int(config["num_layers"])))
+    bounds = aliased_bounds(config, files.arch)
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(options.seed)
+        ids = torch.randint(0, int(config["vocab_size"]), (UMT5_TOKENS,))
+    carrier = load_carrier(files.source, Bindings(bounds, weights, {}), perturb=options.perturb)
+    expected = model(input_ids=ids.unsqueeze(0)).last_hidden_state[0]
+    return Comparison({"last_hidden_state": (carrier(ids), expected)})
+
+
+CHECKS["umt5"] = _umt5_check
+
+
 class GateReport(TypedDict, total=False):
     carrier: Carrier
     source: str
@@ -244,6 +295,7 @@ class GateReport(TypedDict, total=False):
     threshold: float
     error: str
     output_errors: dict[str, float | None]
+    compared: dict[str, dict[str, Json]]
 
 
 def evaluate(files: CarrierFiles, options: Options, check: Check | None) -> tuple[GateReport, bool]:
@@ -258,6 +310,10 @@ def evaluate(files: CarrierFiles, options: Options, check: Check | None) -> tupl
         with torch.inference_mode(), torch.device("cpu"):
             comparison = check(files, options)
             errors = {name: relative_error(*pair) for name, pair in comparison.outputs.items()}
+            report["compared"] = {
+                name: {"shape": list(actual.shape), "numel": actual.numel()}
+                for name, (actual, _) in comparison.outputs.items()
+            }
         if not errors:
             raise GateError("No outputs were compared")
         worst = max(errors.values())

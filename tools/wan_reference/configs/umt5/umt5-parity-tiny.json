@@ -1,0 +1,21 @@
+{
+  "_name_or_path": "google/umt5-xxl (2-layer parity-tiny draft)",
+  "architectures": [
+    "UMT5EncoderModel"
+  ],
+  "d_ff": 33,
+  "d_kv": 5,
+  "d_model": 24,
+  "dense_act_fn": "gelu_new",
+  "dropout_rate": 0.0,
+  "feed_forward_proj": "gated-gelu",
+  "initializer_factor": 1.0,
+  "is_gated_act": true,
+  "layer_norm_epsilon": 1e-06,
+  "model_type": "umt5",
+  "num_heads": 3,
+  "num_layers": 2,
+  "relative_attention_max_distance": 128,
+  "relative_attention_num_buckets": 32,
+  "vocab_size": 64
+}
