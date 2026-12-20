@@ -209,7 +209,7 @@ def per_width_rmsnorm(x, w):
 _NEW_SHIMS = {
     "row_mul": row_mul, "gather_rows": gather_rows, "conv3d": conv3d, "rotate": rotate,
     "relative_bias_attention": relative_bias_attention, "attention": attention, "cast": cast,
-    "RowIndex": RowIndex, "f32": torch.float32, "bf16": torch.bfloat16,
+    "RowIndex": RowIndex, "ConvCache": ConvCache, "f32": torch.float32, "bf16": torch.bfloat16,
 }
 
 # The declared element names the arch.json `elements` map uses.

@@ -1,0 +1,27 @@
+{
+  "_comment": "wan, the Wan2.1 text-to-video pipeline. wan2.1-t2v-1.3b.json is the checkpoint's own model_index.json, verbatim (fetched at 0fad780a, byte-compared against a second fetch); scheduler.json is its scheduler/scheduler_config.json, verbatim — a UniPC config that loads UniPCMultistepScheduler, so the scheduler this carrier runs is the flow-match Euler one, passed explicitly at load with the shift read from that config's flow_shift key (3.0): #1769 §3.5. arch.json states what the checkpoint's configs do not: 50 inference steps and guidance 5.0 (#1769 §3.5), each carrier's stem and subfolder below (umt5-xxl in text_encoder, wan2.1-t2v-1.3b in transformer, wan2.1-vae in vae; the tokenizer is T5TokenizerFast, not a carrier; wan-step has no checkpoint component), and the tables. The clip size is a stem fact stated in the stem's overrides (#1769 §3.5), so it is not here: the gate injects the tiny clip, 5 latent frames of a 3x5 patch grid — a 6x10 latent, 17 video frames of 48x80 — which chains the three tiny carriers of todos 3-5. The tables t_freq[step], dt[step] and freqs are built by tables.py's builders named below over these params; the sigma table (steps+1 rows) is what they derive from and is never uploaded (#1769 §5). The guidance is diffusers' own u + g·(c − u) (pipeline_wan.py:639), and the VAE de-normalization happens once inside wan_vae (pipeline_wan.py:664-672 on the reference side).",
+  "params": [
+    {"name": "num_inference_steps", "value": 50},
+    {"name": "guidance_scale", "value": 5.0}
+  ],
+  "carriers": {
+    "umt5": {"subfolder": "text_encoder", "stem": "umt5-xxl"},
+    "wan-dit": {"subfolder": "transformer", "stem": "wan2.1-t2v-1.3b"},
+    "wan-vae": {"subfolder": "vae", "stem": "wan2.1-vae"},
+    "wan-step": {"subfolder": null, "stem": null}
+  },
+  "scheduler": {
+    "class": "FlowMatchEulerDiscreteScheduler",
+    "shift_from": "scheduler.json:flow_shift"
+  },
+  "tables": {
+    "t_freq": {"builder": "t_freq_steps", "args": ["num_inference_steps", "flow_shift", "freq_dim"]},
+    "dt": {"builder": "dt_rows", "args": ["num_inference_steps", "flow_shift", "patch_dim"]},
+    "freqs": {"builder": "rope_angles", "args": ["latent_frames", "grid_h", "grid_w", "head_dim"]}
+  },
+  "inputs": {
+    "prompt_ids": {"shape": ["text_len"], "kind": "rows"},
+    "negative_ids": {"shape": ["text_len"], "kind": "rows"},
+    "noise": {"shape": ["latent_frames", "grid_h", "grid_w", "patch_dim"], "kind": "rows"}
+  }
+}

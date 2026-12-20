@@ -610,5 +610,256 @@ class WanVaeGateTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, 2)
 
 
+class WanStepGateTests(unittest.TestCase):
+    """The wan-step reference gate end to end, on the committed draft files."""
+
+    def _evaluate(self, options: gate.Options, repo: Path | None = None) -> tuple[gate.GateReport, bool]:
+        return gate.evaluate(gate.resolve_files("wan-step", repo or gate.REPO), options, gate.CHECKS["wan-step"])
+
+    def _source(self) -> str:
+        return (gate.REPO / "tools/wan_reference/dsl/wan-step.py").read_text(encoding="utf-8")
+
+    def _staged_repo(self, temp: str, source: str) -> Path:
+        """A temp repo holding one edited wan-step carrier over the committed configs."""
+        repo = Path(temp)
+        draft = repo / "tools/wan_reference"
+        (draft / "dsl").mkdir(parents=True)
+        (draft / "configs/wan-step").mkdir(parents=True)
+        (draft / "dsl/wan-step.py").write_text(source, encoding="utf-8")
+        real = gate.REPO / "tools/wan_reference"
+        for name in ("wan-step-parity-tiny.json", "arch.json"):
+            shutil.copy(real / f"configs/wan-step/{name}", draft / f"configs/wan-step/{name}")
+        return repo
+
+    def test_gate_passes_at_every_seed_and_names_the_compared_tensor(self):
+        for seed in (1770, 42):
+            with self.subTest(seed=seed):
+                report, passed = self._evaluate(gate.Options("wan-step", seed, False, None))
+                self.assertTrue(passed, report)
+                self.assertEqual(report["compared"], {"latent": {"shape": [1850, 64], "numel": 118400}})
+                self.assertLessEqual(report["rel_err"], gate.THRESHOLD)
+
+    def test_small_magnitude_passes_and_reruns_are_identical(self):
+        options = gate.Options("wan-step", 1770, True, None)
+        first, passed = self._evaluate(options)
+        self.assertTrue(passed, first)
+        second, passed = self._evaluate(options)
+        self.assertTrue(passed, second)
+        self.assertEqual(first, second)
+
+    def test_bf16_latent_reports_a_nonzero_difference(self):
+        # The scheduler's bf16-cast path (:526 with a bf16 model output) rounds
+        # the reference latent back to bf16; the DSL keeps it f32, so the gate
+        # reports a nonzero difference — the f32 latent is visible, never
+        # narrowed away to a vacuous pass.
+        report, passed = self._evaluate(gate.Options("wan-step", 1770, False, None, bf16_latent=True))
+        self.assertFalse(passed, report)
+        self.assertGreater(report["rel_err"], 0.0)
+        self.assertGreater(report["rel_err"], gate.THRESHOLD)
+
+    def test_p3_b_form_parses_and_passes(self):
+        # Outcome B's explicit cast is the alternative form: with the A line
+        # replaced by the B comment beneath it, the carrier parses and passes.
+        source = self._source().replace(
+            "return add(latent, row_mul(velocity, dt))",
+            "return add(latent, row_mul(cast(velocity, f32), dt))",
+        )
+        ast.parse(source)
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self._staged_repo(temp, source)
+            report, passed = self._evaluate(gate.Options("wan-step", 1770, False, None), repo)
+        self.assertTrue(passed, report)
+
+    def test_zeroed_update_fails(self):
+        # misleading_success_output: a DSL that drops the dt·velocity update and
+        # returns the latent unchanged must fall.
+        source = self._source().replace("return add(latent, row_mul(velocity, dt))", "return latent")
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self._staged_repo(temp, source)
+            report, passed = self._evaluate(gate.Options("wan-step", 1770, False, None), repo)
+        self.assertFalse(passed, report)
+        self.assertGreater(report["rel_err"], gate.THRESHOLD)
+
+    def test_steps_zero_is_rejected(self):
+        report, passed = self._evaluate(gate.Options("wan-step", 1770, False, None, steps=0))
+        self.assertFalse(passed)
+        self.assertIn("--steps must be at least 1", report["error"])
+
+
+class WanGateTests(unittest.TestCase):
+    """The wan pipeline reference gate end to end, on the committed draft files."""
+
+    def _evaluate(self, options: gate.Options, repo: Path | None = None) -> tuple[gate.GateReport, bool]:
+        return gate.evaluate(gate.resolve_files("wan", repo or gate.REPO), options, gate.CHECKS["wan"])
+
+    def _source(self) -> str:
+        return (gate.REPO / "tools/wan_reference/dsl/wan.py").read_text(encoding="utf-8")
+
+    def _staged_repo(self, temp: str, source: str) -> Path:
+        """A temp repo holding one edited wan carrier over the committed configs
+        and the four callee carriers it calls."""
+        repo = Path(temp)
+        draft = repo / "tools/wan_reference"
+        real = gate.REPO / "tools/wan_reference"
+        (draft / "dsl").mkdir(parents=True)
+        for carrier in ("umt5", "wan-dit", "wan-vae", "wan-step"):
+            shutil.copytree(real / f"configs/{carrier}", draft / f"configs/{carrier}")
+            shutil.copy(real / f"dsl/{carrier}.py", draft / f"dsl/{carrier}.py")
+        shutil.copytree(real / "configs/wan", draft / "configs/wan")
+        (draft / "dsl/wan.py").write_text(source, encoding="utf-8")
+        return repo
+
+    def test_gate_passes_at_four_steps_and_names_the_compared_tensors(self):
+        report, passed = self._evaluate(gate.Options("wan", 1770, False, None, steps=4))
+        self.assertTrue(passed, report)
+        self.assertEqual(
+            report["compared"],
+            {
+                "latent": {"shape": [75, 64], "numel": 4800},
+                "raw_frames": {"shape": [65280, 3], "numel": 195840},
+                "postprocessed_frames": {"shape": [65280, 3], "numel": 195840},
+            },
+        )
+        self.assertGreater(report["notes"]["max_abs"], 1)
+        self.assertEqual(report["notes"]["steps"], 4)
+        self.assertEqual(report["notes"]["guidance_scale"], 5.0)
+        self.assertLessEqual(report["rel_err"], gate.THRESHOLD)
+
+    def test_default_is_the_archs_fifty_steps(self):
+        # Without --steps the gate runs the arch's declared 50-step schedule.
+        report, passed = self._evaluate(gate.Options("wan", 1770, False, None))
+        self.assertTrue(passed, report)
+        self.assertEqual(report["notes"]["steps"], 50)
+
+    def test_small_magnitude_passes_and_reruns_are_identical(self):
+        options = gate.Options("wan", 1770, True, None, steps=4)
+        first, passed = self._evaluate(options)
+        self.assertTrue(passed, first)
+        self.assertGreater(first["notes"]["max_abs"], 1)
+        second, passed = self._evaluate(options)
+        self.assertTrue(passed, second)
+        self.assertEqual(first, second)
+
+    def test_skip_denorm_fails_raw_frames_but_latents_pass(self):
+        # Identity de-norm tables make wan_vae's de-normalization a no-op, so
+        # the normalized latent decodes and the raw-frames comparison fails
+        # while the latent, compared before the VAE, still passes.
+        report, passed = self._evaluate(gate.Options("wan", 1770, False, None, steps=4, skip_denorm=True))
+        self.assertFalse(passed, report)
+        self.assertLessEqual(report["output_errors"]["latent"], gate.THRESHOLD)
+        self.assertGreater(report["output_errors"]["raw_frames"], gate.THRESHOLD)
+        self.assertGreater(report["output_errors"]["postprocessed_frames"], gate.THRESHOLD)
+
+    def test_clamped_reference_fails_raw_frames_only(self):
+        # vae.decode clamps (autoencoder_kl_wan.py:1214) and the fixture peaks
+        # beyond [-1, 1] (asserted, in the JSON line), so the clamped reference
+        # fails the raw-frames comparison — while the latent still passes and
+        # the (x·0.5+0.5).clamp(0, 1) post-processing absorbs the clamp.
+        report, passed = self._evaluate(gate.Options("wan", 1770, False, None, steps=4, clamped_reference=True))
+        self.assertFalse(passed, report)
+        self.assertLessEqual(report["output_errors"]["latent"], gate.THRESHOLD)
+        self.assertGreater(report["output_errors"]["raw_frames"], gate.THRESHOLD)
+        self.assertLessEqual(report["output_errors"]["postprocessed_frames"], gate.THRESHOLD)
+
+    def test_reverse_frames_fails_raw_frames(self):
+        report, passed = self._evaluate(gate.Options("wan", 1770, False, None, steps=4, reverse_frames=True))
+        self.assertFalse(passed, report)
+        self.assertLessEqual(report["output_errors"]["latent"], gate.THRESHOLD)
+        self.assertGreater(report["output_errors"]["raw_frames"], gate.THRESHOLD)
+
+    def test_reverse_video_frames_is_the_exact_video_axis_permutation(self):
+        # T6-QA-REVERSE-FRAMES: the control reverses the 17 decoded video frames
+        # — output frame i is original frame 16 − i with its rows intact — not
+        # the five decoder chunks of 1/4/4/4/4 frames (which would give
+        # [13,14,15,16,9,10,11,12,5,6,7,8,1,2,3,4,0]).
+        frames = torch.arange(17 * 6 * 3, dtype=torch.float32).reshape(17 * 6, 3)
+        reversed_frames = gate.reverse_video_frames(frames, 17)
+        for i in range(17):
+            self.assertTrue(
+                torch.equal(reversed_frames[i * 6 : (i + 1) * 6], frames[(16 - i) * 6 : (17 - i) * 6]), i
+            )
+        self.assertTrue(torch.equal(gate.reverse_video_frames(reversed_frames, 17), frames))
+
+    def test_a_second_vae_side_denormalization_fails_raw_frames_only(self):
+        # T6-AC-LAST-STEP-LATENT: the latent check taps the final wan_step
+        # result, so a second de-normalization added after the denoising loop
+        # (before wan_vae) fails the frame comparisons while the reported
+        # latent stays bit-identical to the unmutated run's.
+        vae_config = json.loads(
+            (gate.REPO / "tools/wan_reference/configs/wan-vae/wan-vae-parity-tiny.json").read_text(encoding="utf-8")
+        )
+        std, mean = vae_config["latents_std"], vae_config["latents_mean"]
+        source = self._source().replace(
+            "    latent = reshape(latent, [latent_frames, grid_patches, patch_dim])",
+            "    latent = reshape(latent, [latent_frames, grid_patches, patch_dim])\n"
+            "    latent = (latent.view(latent_frames, grid_patches, patch_dim // 16, 16)\n"
+            f"        * torch.tensor({std}).view(1, 1, 1, 16)\n"
+            f"        + torch.tensor({mean}).view(1, 1, 1, 16)).reshape(latent_frames, grid_patches, patch_dim)",
+        )
+        clean, passed = self._evaluate(gate.Options("wan", 1770, False, None, steps=4))
+        self.assertTrue(passed, clean)
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self._staged_repo(temp, source)
+            report, passed = self._evaluate(gate.Options("wan", 1770, False, None, steps=4), repo)
+        self.assertFalse(passed, report)
+        self.assertEqual(report["output_errors"]["latent"], clean["output_errors"]["latent"])
+        self.assertGreater(report["output_errors"]["raw_frames"], gate.THRESHOLD)
+        self.assertGreater(report["output_errors"]["postprocessed_frames"], gate.THRESHOLD)
+
+    def test_dt_index_out_of_range_fails_with_a_named_denoising_error(self):
+        # T6-ADV-DT-INDEX-STAGE: a schedule index that leaves its table
+        # (dt[step + 1] at the last step) must fail as the gate's own JSON
+        # report naming the denoising stage, the index and the step count —
+        # never an uncaught traceback with empty stdout.
+        source = self._source().replace("wan_step(v, latent, dt[step])", "wan_step(v, latent, dt[step + 1])")
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self._staged_repo(temp, source)
+            report, passed = self._evaluate(gate.Options("wan", 1770, False, None, steps=4), repo)
+        self.assertFalse(passed)
+        self.assertIn("denoising: schedule index out of range (4 steps)", report["error"])
+        self.assertIn("index 4 is out of bounds", report["error"])
+        self.assertIsNone(report["rel_err"])
+
+    def test_zeroed_frames_fail(self):
+        # misleading_success_output: a zeroed DSL frame tensor must fail.
+        source = self._source().replace(
+            "return torch.cat(video, dim=0)",
+            "frames = torch.cat(video, dim=0)\n    return sub(frames, frames)",
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self._staged_repo(temp, source)
+            report, passed = self._evaluate(gate.Options("wan", 1770, False, None, steps=4), repo)
+        self.assertFalse(passed, report)
+        self.assertGreater(report["output_errors"]["raw_frames"], gate.THRESHOLD)
+
+    def test_guidance_one_fails_the_latent_check(self):
+        # The guidance value is live in the compared latent: a DSL that guides
+        # with g=1 while the pipeline guides with the arch's 5.0 must fail the
+        # latent check itself, so the stage is named.
+        source = self._source().replace("scalar(guidance_scale)", "scalar(1.0)")
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self._staged_repo(temp, source)
+            report, passed = self._evaluate(gate.Options("wan", 1770, False, None, steps=4), repo)
+        self.assertFalse(passed, report)
+        self.assertGreater(report["output_errors"]["latent"], gate.THRESHOLD)
+
+    def test_bf16_latent_is_a_wan_step_control(self):
+        report, passed = self._evaluate(gate.Options("wan", 1770, False, None, bf16_latent=True))
+        self.assertFalse(passed)
+        self.assertIn("--bf16-latent is a wan-step control", report["error"])
+
+    def test_steps_zero_is_rejected(self):
+        report, passed = self._evaluate(gate.Options("wan", 1770, False, None, steps=0))
+        self.assertFalse(passed)
+        self.assertIn("--steps must be at least 1", report["error"])
+
+    def test_unknown_flag_is_rejected(self):
+        argv = ["reference_gate.py", "--carrier", "wan", "--no-such-flag"]
+        with patch.object(sys, "argv", argv):
+            with self.assertRaises(SystemExit) as raised:
+                gate.main()
+        self.assertEqual(raised.exception.code, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

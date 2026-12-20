@@ -38,6 +38,22 @@ def t_freq(t: torch.Tensor | float, freq_dim: int = 256) -> torch.Tensor:
     return torch.nn.functional.pad(embedding, (0, freq_dim % 2))
 
 
+def t_freq_steps(num_steps: int, shift: float, freq_dim: int = 256) -> torch.Tensor:
+    """The pipeline's per-step t_freq table: one [1, freq_dim] row per step at
+    the scheduler's own timestep t = 1000·σ[s]
+    (scheduling_flow_match_euler_discrete.py:367), so `t_freq[step]` is the
+    denoiser's declared [1, freq_dim] input."""
+    return t_freq(sigmas(num_steps, shift)[:-1] * 1000.0, freq_dim).unsqueeze(1)
+
+
+def dt_rows(num_steps: int, shift: float, width: int) -> torch.Tensor:
+    """The pipeline's per-step dt table: one broadcast [1, width] row per step
+    holding σ[s+1] − σ[s] — #1770's proof design materializes the broadcast
+    row, so `dt[step]` is the step carrier's declared [1, width] input."""
+    steps = dt(sigmas(num_steps, shift))
+    return steps[:, None, None].expand(-1, 1, width).contiguous()
+
+
 def rope_angles(frames: int, h: int, w: int, head_dim: int) -> torch.Tensor:
     """One fp32 angle per adjacent pair, in (frame, height, width) patch row order."""
     spatial_dim = 2 * (head_dim // 6)

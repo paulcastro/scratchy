@@ -17,7 +17,7 @@ from typing import Final, Literal, TypedDict, assert_never, get_args
 from unittest.mock import patch
 
 import torch
-from diffusers import AutoencoderKLWan, FlowMatchEulerDiscreteScheduler, WanTransformer3DModel
+from diffusers import AutoencoderKLWan, FlowMatchEulerDiscreteScheduler, WanPipeline, WanTransformer3DModel
 from diffusers.models.autoencoders.autoencoder_kl_wan import unpatchify
 from transformers import UMT5Config, UMT5EncoderModel
 
@@ -44,6 +44,7 @@ class CarrierFiles:
     source: Path
     config: Path
     arch: Path
+    repo: Path
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +58,11 @@ class Options:
     adaln_elem: Literal["f32", "bf16"] = "f32"
     elem_flip: Literal["t_freq", "time_embedder"] | None = None
     no_zero_past: bool = False
+    steps: int | None = None
+    skip_denorm: bool = False
+    clamped_reference: bool = False
+    reverse_frames: bool = False
+    bf16_latent: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +80,13 @@ type Check = Callable[[CarrierFiles, Options], Comparison]
 CHECKS: Final[dict[Carrier, Check]] = {}
 
 
+_CARRIER_CONFIG: Final[dict[Carrier, str]] = {
+    # Every carrier reads its own parity-tiny fixture but the pipeline: its
+    # config slot is the checkpoint's own model_index.json, verbatim.
+    "wan": "wan2.1-t2v-1.3b.json",
+}
+
+
 def resolve_files(carrier: Carrier, repo: Path = REPO) -> CarrierFiles:
     """Prefer the compiled tree per file, falling back to the draft tree."""
     compiled, draft = repo / "crates/models/arch", repo / "tools/wan_reference"
@@ -82,10 +95,12 @@ def resolve_files(carrier: Carrier, repo: Path = REPO) -> CarrierFiles:
         candidate = compiled / relative
         return (candidate if candidate.is_file() else draft / relative).resolve()
 
+    config_name = _CARRIER_CONFIG.get(carrier, f"{carrier}-parity-tiny.json")
     return CarrierFiles(
         resolve(f"dsl/{carrier}.py"),
-        resolve(f"configs/{carrier}/{carrier}-parity-tiny.json"),
+        resolve(f"configs/{carrier}/{config_name}"),
         resolve(f"configs/{carrier}/arch.json"),
+        repo.resolve(),
     )
 
 
@@ -144,8 +159,12 @@ def build_reference(
             case "wan-vae":
                 with cpu_reference_precision():
                     return AutoencoderKLWan.from_config(config).float().eval()
-            case "wan-step" | "wan":
+            case "wan-step":
                 return FlowMatchEulerDiscreteScheduler.from_config(config)
+            case "wan":
+                raise GateError(
+                    "The pipeline carrier has no single reference module; its gate builds each callee's own"
+                )
             case unreachable:
                 assert_never(unreachable)
 
@@ -686,6 +705,14 @@ def video_rows(video: torch.Tensor) -> torch.Tensor:
     return video[0].permute(1, 2, 3, 0).reshape(-1, video.shape[1])
 
 
+def reverse_video_frames(frames: torch.Tensor, video_frames: int) -> torch.Tensor:
+    """The decoded rows with their video-frame axis reversed, each frame's row
+    order kept — the wrong assembly --reverse-frames stages: frame i becomes
+    frame video_frames − 1 − i, including inside a decoder chunk."""
+    rows_per_frame = frames.shape[0] // video_frames
+    return frames.view(video_frames, rows_per_frame, frames.shape[1]).flip(0).reshape(frames.shape)
+
+
 def _wan_vae_check(files: CarrierFiles, options: Options) -> Comparison:
     """IS-1 for the decoder: the DSL's per-frame rows, one latent frame per call
     over one ConvCache, against decode_unclamped. Two clips decode through the
@@ -753,6 +780,296 @@ def _wan_vae_check(files: CarrierFiles, options: Options) -> Comparison:
 CHECKS["wan-vae"] = _wan_vae_check
 
 
+WAN_STEP_ROWS: Final = 37  # An awkward row count: no power of two or 256 divides it.
+WAN_STEP_WIDTH: Final = 64  # The latent row: 16 channels over the (1, 2, 2) patch.
+WAN_STEP_STEPS: Final = 50  # The plan's own step count; --steps overrides.
+
+
+def _step_count(options: Options, default: int) -> int:
+    steps = options.steps if options.steps is not None else default
+    if steps < 1:
+        raise GateError(f"--steps must be at least 1, not {steps}")
+    return steps
+
+
+def _wan_step_check(files: CarrierFiles, options: Options) -> Comparison:
+    """IS-1 for one Euler update: the DSL's f32 latent against the scheduler's
+    own `step(velocity.float(), t, latent)` over every step of the shift-3.0
+    schedule, one comparison row per step. --bf16-latent feeds the scheduler's
+    bf16-cast path (:526 with a bf16 model output): the reference latent comes
+    back bf16-rounded, and the nonzero difference against the f32 DSL output
+    proves the f32 latent is visible to the gate."""
+    for flag in ("skip_denorm", "clamped_reference", "reverse_frames"):
+        if getattr(options, flag):
+            raise GateError(f"--{flag.replace('_', '-')} is a wan control, not a wan-step one")
+    scheduler = build_reference("wan-step", files.config, options.seed)
+    steps = _step_count(options, WAN_STEP_STEPS)
+    scheduler.set_timesteps(steps)
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(options.seed)
+        latent = torch.randn(WAN_STEP_ROWS, WAN_STEP_WIDTH)
+        velocity = torch.randn(WAN_STEP_ROWS, WAN_STEP_WIDTH).to(torch.bfloat16)
+    if options.small_magnitude:
+        latent, velocity = latent * SMALL_MAGNITUDE_SCALE, velocity * SMALL_MAGNITUDE_SCALE
+    elements = read_json(files.arch).get("elements")
+    carrier = load_carrier(files.source, Bindings({}, {}, {}), perturb=options.perturb, elements=elements)
+    model_output = velocity if options.bf16_latent else velocity.float()
+    dts = scheduler.sigmas[1:] - scheduler.sigmas[:-1]
+    actual, expected = [], []
+    for i, t in enumerate(scheduler.timesteps):
+        dt = torch.full((1, WAN_STEP_WIDTH), float(dts[i]), dtype=torch.float32)
+        actual.append(carrier(velocity, latent, dt))
+        expected.append(scheduler.step(model_output, t, latent).prev_sample)
+    return Comparison({"latent": (torch.cat(actual), torch.cat(expected))}, notes={"steps": steps})
+
+
+CHECKS["wan-step"] = _wan_step_check
+
+
+WAN_LATENT_FRAMES: Final = 5  # 17 video frames: latent frame 3 brings the VAE doublers to steady state (todo 5's fixture).
+WAN_GRID: Final = (3, 5)  # 15 patch rows per latent frame: the tiny VAE's 6x10 latent grid, the tiny DiT's 3x5 patch grid.
+
+
+def _wan_check(files: CarrierFiles, options: Options) -> Comparison:
+    """IS-1 for the pipeline: a tiny WanPipeline — the Euler scheduler passed
+    explicitly, because the checkpoint's own scheduler.json is UniPC — against
+    the DSL chain umt5 → wan_dit ×2 → guidance → wan_step → wan_vae, on the same
+    tiny modules, noise and prompt embeddings, in fp32. Three comparisons name
+    their stage: the final wan_step latent (tapped after the last step, before
+    any VAE-side transformation, so a failure names the stage), the raw
+    de-normalized unclamped frames (the gate; the fixture peaks beyond [-1, 1],
+    asserted and printed), and the (x·0.5+0.5).clamp(0, 1) post-processing
+    against the pipeline's output_type="np" frames — the step `scr generate`
+    must also do. --skip-denorm drops the VAE de-normalization on the DSL side
+    (identity tables: wan_vae's de-norm lines become a no-op, so the normalized
+    latent decodes); --clamped-reference swaps vae.decode in on the reference
+    side (it clamps at autoencoder_kl_wan.py:1214); --reverse-frames assembles
+    the DSL frames in reverse order on the decoded video axis. All three must
+    fail the raw-frames comparison while the latent still passes."""
+    if options.bf16_latent:
+        raise GateError("--bf16-latent is a wan-step control, not a wan one")
+    arch = read_json(files.arch)
+    scheduler_config = read_json(files.config.parent / "scheduler.json")
+    if "flow_shift" not in scheduler_config:
+        raise GateError("configs/wan/scheduler.json has no flow_shift key to read the Euler shift from")
+    bounds = aliased_bounds(read_json(files.config), files.arch)
+    steps = _step_count(options, int(bounds["num_inference_steps"]))
+    bounds["num_inference_steps"] = steps
+    flow_shift = float(scheduler_config["flow_shift"])
+    bounds["flow_shift"] = flow_shift
+    guidance = bounds["guidance_scale"]
+    if not isinstance(guidance, (int, float)) or not guidance > 1.0:
+        raise GateError(f"guidance_scale {guidance!r} does not enable classifier-free guidance (pipeline_wan.py:637)")
+
+    umt5_files = resolve_files("umt5", files.repo)
+    dit_files = resolve_files("wan-dit", files.repo)
+    vae_files = resolve_files("wan-vae", files.repo)
+    step_files = resolve_files("wan-step", files.repo)
+    umt5_config = read_json(umt5_files.config)
+    dit_config = read_json(dit_files.config)
+    vae_config = read_json(vae_files.config)
+    umt5_model, dit_model, vae_model = models = (
+        build_reference("umt5", umt5_files.config, options.seed),
+        build_reference("wan-dit", dit_files.config, options.seed),
+        build_reference("wan-vae", vae_files.config, options.seed),
+    )
+    if options.small_magnitude:
+        with torch.no_grad():
+            for model in models:
+                for parameter in model.parameters():
+                    parameter.mul_(SMALL_MAGNITUDE_SCALE)
+
+    # The clip the three tiny fixtures chain: a [grid_h·p_h, grid_w·p_w] latent.
+    grid_h, grid_w = WAN_GRID
+    patch = tuple(int(p) for p in dit_config["patch_size"])
+    dit_bounds = aliased_bounds(dit_config, dit_files.arch)
+    vae_bounds = aliased_bounds(vae_config, vae_files.arch)
+    if (int(vae_bounds["h0"]), int(vae_bounds["w0"])) != (grid_h * patch[1], grid_w * patch[2]):
+        raise GateError("The tiny VAE's latent grid does not match the pipeline's clip")
+    if int(dit_config["in_channels"]) != int(vae_config["z_dim"]):
+        raise GateError("The tiny DiT's latent width does not match the tiny VAE's z_dim")
+
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(options.seed)
+        ids = torch.randint(0, int(umt5_config["vocab_size"]), (UMT5_TOKENS,))
+        negative_ids = torch.randint(0, int(umt5_config["vocab_size"]), (UMT5_TOKENS,))
+        noise = torch.randn(1, int(dit_config["in_channels"]), WAN_LATENT_FRAMES, grid_h * patch[1], grid_w * patch[2])
+
+    # The out-of-range VAE fixture (todo 5): conv_out is scaled so the raw
+    # decode peaks past the clamp range, so a clamp anywhere shows.
+    mean = torch.tensor(vae_config["latents_mean"], dtype=torch.float32).view(1, -1, 1, 1, 1)
+    std = 1.0 / torch.tensor(vae_config["latents_std"], dtype=torch.float32).view(1, -1, 1, 1, 1)
+    with torch.no_grad():
+        probe = decode_unclamped(vae_model, noise / std + mean)
+        scale = WAN_VAE_TARGET_MAX_ABS / probe.abs().max().item()
+        if not (math.isfinite(scale) and scale > 0.0):
+            raise GateError(f"The tiny VAE probe decoded to nothing usable: max|x| = {probe.abs().max().item()}")
+        vae_model.decoder.conv_out.weight.mul_(scale)
+        vae_model.decoder.conv_out.bias.mul_(scale)
+
+    # The callee carriers, each with its own weights, bounds and tables, in
+    # fp32 — `bf16` names f32, exactly as the wan-dit gate's parity run. Each
+    # call names its pipeline stage, so an indexing error escaping the carrier
+    # chain reports the stage it failed in.
+    fp32 = {"bf16": torch.float32}
+    stage: list[str] = ["preparation"]
+
+    def at_stage(call: CarrierFn, name: str) -> CarrierFn:
+        def staged(*args: Input) -> torch.Tensor | tuple[torch.Tensor, ...]:
+            stage[:] = [name]
+            return call(*args)
+
+        return staged
+
+    umt5_call = at_stage(
+        load_carrier(
+            umt5_files.source,
+            Bindings(
+                aliased_bounds(umt5_config, umt5_files.arch),
+                map_weights(umt5_model, umt5_files.arch, umt5_weight_bindings(int(umt5_config["num_layers"]))),
+                {},
+            ),
+            perturb=options.perturb,
+            overrides=fp32,
+        ),
+        "text encoding",
+    )
+    dit_call = at_stage(
+        load_carrier(
+            dit_files.source,
+            Bindings(dit_bounds, map_weights(dit_model, dit_files.arch, wan_dit_weight_bindings(int(dit_config["num_layers"]))), {}),
+            perturb=options.perturb,
+            overrides=fp32,
+        ),
+        "denoising",
+    )
+    # The latent check taps the final wan_step result — after the last step,
+    # before any VAE-side transformation, so a defect between the denoising
+    # loop and the decoder fails the frame comparisons while the reported
+    # latent still names the stage it belongs to.
+    step_result: list[torch.Tensor] = []
+    step_decoding = load_carrier(step_files.source, Bindings({}, {}, {}), perturb=options.perturb, overrides=fp32)
+
+    def step_call(velocity, latent, dt):
+        stage[:] = ["denoising"]
+        updated = step_decoding(velocity, latent, dt)
+        step_result[:] = [updated.detach().clone()]
+        return updated
+
+    vae_tables = build_tables(read_json(vae_files.arch), vae_bounds)
+    if options.skip_denorm:
+        vae_tables["latents_std"] = torch.ones_like(vae_tables["latents_std"])
+        vae_tables["latents_mean"] = torch.zeros_like(vae_tables["latents_mean"])
+    vae_call = at_stage(
+        load_carrier(
+            vae_files.source,
+            Bindings(vae_bounds, map_weights(vae_model, vae_files.arch, wan_vae_weight_bindings()), vae_tables),
+            perturb=options.perturb,
+            overrides=fp32,
+        ),
+        "decoding",
+    )
+
+    bounds.update(
+        freq_dim=dit_bounds["freq_dim"],
+        head_dim=dit_bounds["head_dim"],
+        latent_frames=WAN_LATENT_FRAMES,
+        grid_h=grid_h,
+        grid_w=grid_w,
+        grid_patches=grid_h * grid_w,
+        patch_dim=int(dit_config["in_channels"]) * patch[0] * patch[1] * patch[2],
+    )
+    pipeline = load_carrier(
+        files.source,
+        Bindings(
+            bounds,
+            {},
+            {
+                **build_tables(arch, bounds),
+                "umt5": umt5_call,
+                "wan_dit": dit_call,
+                "wan_step": step_call,
+                "wan_vae": vae_call,
+            },
+        ),
+        perturb=options.perturb,
+        overrides=fp32,
+    )
+    try:
+        dsl_frames = pipeline(ids, negative_ids, patch_rows(noise, patch))
+    except IndexError as exc:
+        # A schedule index that left its table's leading axis (dt[step + 1] on
+        # the last step, t_freq likewise) fails as the gate's own JSON report
+        # naming the stage it happened in — never an uncaught traceback with
+        # empty stdout. The index itself and the step count come from the
+        # caught error and the bound schedule; nothing is padded or clamped.
+        raise GateError(f"{stage[0]}: schedule index out of range ({steps} steps): {exc}") from exc
+
+    # The reference: the tiny pipeline itself, fed the same noise and the same
+    # tiny umT5's embeddings, so tokenization is not in the comparison.
+    with cpu_reference_precision():
+        prompt_embeds = umt5_model(input_ids=ids.unsqueeze(0)).last_hidden_state
+        negative_embeds = umt5_model(input_ids=negative_ids.unsqueeze(0)).last_hidden_state
+        pipe = WanPipeline(
+            tokenizer=None,
+            text_encoder=umt5_model,
+            transformer=dit_model,
+            vae=vae_model,
+            scheduler=FlowMatchEulerDiscreteScheduler(shift=flow_shift),
+        )
+        pipe.set_progress_bar_config(disable=True)
+        call = dict(
+            guidance_scale=float(guidance),
+            num_inference_steps=steps,
+            num_frames=(WAN_LATENT_FRAMES - 1) * vae_model.config.scale_factor_temporal + 1,
+            height=grid_h * patch[1] * vae_model.config.scale_factor_spatial,
+            width=grid_w * patch[2] * vae_model.config.scale_factor_spatial,
+            latents=noise,
+            prompt_embeds=prompt_embeds,
+            negative_prompt_embeds=negative_embeds,
+        )
+        latent_reference = pipe(output_type="latent", **call).frames
+        np_frames = pipe(output_type="np", **call).frames
+
+    def denorm(z: torch.Tensor) -> torch.Tensor:
+        # pipeline_wan.py:664-672: divide by the reciprocal, then add the mean.
+        return z / std + mean
+
+    unclamped_reference = decode_unclamped(vae_model, denorm(latent_reference))
+    max_abs = unclamped_reference.abs().max().item()
+    if not max_abs > 1.0:
+        raise GateError(f"The tiny VAE fixture stayed inside [-1, 1]: max|x| = {max_abs}")
+    # --clamped-reference swaps the clamped vae.decode in on the reference side
+    # (autoencoder_kl_wan.py:1214); the peak is asserted on the unclamped decode.
+    raw_reference = vae_model.decode(denorm(latent_reference)).sample if options.clamped_reference else unclamped_reference
+
+    if options.reverse_frames:
+        # The reversal runs on the decoded video axis (17 frames), each frame's
+        # rows kept in order — frame i becomes frame video_frames − 1 − i,
+        # including inside a 4-frame decoder chunk.
+        video_frames = (WAN_LATENT_FRAMES - 1) * int(vae_model.config.scale_factor_temporal) + 1
+        dsl_frames = reverse_video_frames(dsl_frames, video_frames)
+
+    def postprocess(video: torch.Tensor) -> torch.Tensor:
+        # image_processor.py:235: (x·0.5+0.5).clamp(0, 1) — the step `scr generate` must also do.
+        return (video * 0.5 + 0.5).clamp(0, 1)
+
+    return Comparison(
+        {
+            "latent": (step_result[0], patch_rows(latent_reference, patch)),
+            "raw_frames": (dsl_frames, video_rows(raw_reference)),
+            "postprocessed_frames": (
+                postprocess(dsl_frames),
+                torch.from_numpy(np_frames[0]).reshape(dsl_frames.shape),
+            ),
+        },
+        notes={"max_abs": max_abs, "steps": steps, "guidance_scale": guidance},
+    )
+
+
+CHECKS["wan"] = _wan_check
+
+
 class GateReport(TypedDict, total=False):
     carrier: Carrier
     source: str
@@ -808,6 +1125,11 @@ def main() -> int:
     parser.add_argument("--adaln-elem", choices=("f32", "bf16"), default="f32")
     parser.add_argument("--elem-flip", choices=("t_freq", "time_embedder"))
     parser.add_argument("--no-zero-past", action="store_true")
+    parser.add_argument("--steps", type=int)
+    parser.add_argument("--skip-denorm", action="store_true")
+    parser.add_argument("--clamped-reference", action="store_true")
+    parser.add_argument("--reverse-frames", action="store_true")
+    parser.add_argument("--bf16-latent", action="store_true")
     options = Options(**vars(parser.parse_args()))
     report, passed = evaluate(resolve_files(options.carrier), options, CHECKS.get(options.carrier))
     print(json.dumps({**report, "pass": passed}, allow_nan=False))

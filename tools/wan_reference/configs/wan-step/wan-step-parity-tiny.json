@@ -1,0 +1,5 @@
+{
+  "_name_or_path": "flow-match Euler parity-tiny (the wan-step gate's scheduler: shift 3.0 over 1000 train steps, the same schedule the wan pipeline runs)",
+  "num_train_timesteps": 1000,
+  "shift": 3.0
+}

@@ -1,0 +1,13 @@
+{
+  "_comment": "wan-step, one flow-match Euler update: latent' = latent + dt·velocity, the #1770 proof carrier (plan IS-7). Three declared row inputs (#1770 Model row) and their elements, nothing else: no weights, no layers, no attention. velocity is bf16 [rows, width] — what a bf16 denoiser emits; latent is f32 [rows, width] and dt is f32 [1, width] — the scheduler's σ[s+1] − σ[s] broadcast across the row — so the product dt·velocity forms in f32 and the update stays f32. That is #1770 open point 3's outcome A (row_mul(bf16, f32) widens at the first mixed op); outcome B's explicit cast is the commented line in the carrier. The reference is FlowMatchEulerDiscreteScheduler(shift=3.0).step(velocity.float(), t, latent): the scheduler widens the sample (scheduling_flow_match_euler_discrete.py:507) and computes sample + dt·model_output (:520), and with a bf16 model output it rounds the latent back at :526 — the f32-latent rule (#1769 §3.3's PR 11) the gate's --bf16-latent control pins by reporting the difference.",
+  "inputs": {
+    "velocity": {"shape": ["rows", "width"], "kind": "rows", "element": "bf16"},
+    "latent": {"shape": ["rows", "width"], "kind": "rows", "element": "f32"},
+    "dt": {"shape": [1, "width"], "kind": "rows", "element": "f32"}
+  },
+  "elements": {
+    "velocity": "bf16",
+    "latent": "f32",
+    "dt": "f32"
+  }
+}
