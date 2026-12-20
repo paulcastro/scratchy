@@ -491,5 +491,124 @@ class WanDitGateTests(unittest.TestCase):
         self.assertGreater(report["rel_err"], gate.THRESHOLD)
 
 
+class WanVaeGateTests(unittest.TestCase):
+    """The wan-vae reference gate end to end, on the committed draft files."""
+
+    def _evaluate(self, options: gate.Options, repo: Path | None = None) -> tuple[gate.GateReport, bool]:
+        return gate.evaluate(gate.resolve_files("wan-vae", repo or gate.REPO), options, gate.CHECKS["wan-vae"])
+
+    def _staged_repo(self, temp: str, source: str) -> Path:
+        """A temp repo holding one edited wan-vae carrier over the committed configs."""
+        repo = Path(temp)
+        draft = repo / "tools/wan_reference"
+        (draft / "dsl").mkdir(parents=True)
+        (draft / "configs/wan-vae").mkdir(parents=True)
+        (draft / "dsl/wan-vae.py").write_text(source, encoding="utf-8")
+        real = gate.REPO / "tools/wan_reference"
+        for name in ("wan-vae-parity-tiny.json", "arch.json", "weights.json"):
+            shutil.copy(real / f"configs/wan-vae/{name}", draft / f"configs/wan-vae/{name}")
+        return repo
+
+    def _wan_vae_source(self) -> str:
+        return (gate.REPO / "tools/wan_reference/dsl/wan-vae.py").read_text(encoding="utf-8")
+
+    def test_gate_passes_and_names_the_compared_frames(self):
+        # Two clips of 17 video frames each (1 + 4·4 latent frames), both decoded
+        # through one ConvCache, zeroed between clips.
+        report, passed = self._evaluate(gate.Options("wan-vae", 1770, False, None))
+        self.assertTrue(passed, report)
+        shape = {"shape": [65280, 3], "numel": 195840}
+        self.assertEqual(report["compared"], {"frames": shape, "second_clip_frames": shape})
+        self.assertLessEqual(report["rel_err"], gate.THRESHOLD)
+
+    def test_gate_passes_at_a_second_seed_and_small_magnitude(self):
+        for options in (gate.Options("wan-vae", 42, False, None), gate.Options("wan-vae", 1770, True, None)):
+            with self.subTest(seed=options.seed, small_magnitude=options.small_magnitude):
+                report, passed = self._evaluate(options)
+                self.assertTrue(passed, report)
+                self.assertGreater(report["notes"]["max_abs"], 1)
+                self.assertLessEqual(report["rel_err"], gate.THRESHOLD)
+
+    def test_reruns_are_identical(self):
+        # stale_state: the gate is deterministic — identical reports across runs.
+        first, passed = self._evaluate(gate.Options("wan-vae", 1770, False, None))
+        self.assertTrue(passed, first)
+        second, passed = self._evaluate(gate.Options("wan-vae", 1770, False, None))
+        self.assertTrue(passed, second)
+        self.assertEqual(first, second)
+
+    def test_fixture_leaves_the_unit_range(self):
+        # The max|x| > 1 assertion is live: aiming the fixture's peak back inside
+        # [-1, 1] must fail the gate with the fixture error, never pass vacuously.
+        with patch.object(gate, "WAN_VAE_TARGET_MAX_ABS", 0.5):
+            report, passed = self._evaluate(gate.Options("wan-vae", 1770, False, None))
+        self.assertFalse(passed)
+        self.assertIn("stayed inside [-1, 1]", report["error"])
+
+    def test_no_zero_past_fails_the_second_clip_only(self):
+        # A second clip decoded without past.zero() reads the first clip's frames
+        # and fails; the first clip, decoded from the zeroed cache, still passes —
+        # zeroing between clips is what makes the second clip pass.
+        report, passed = self._evaluate(gate.Options("wan-vae", 1770, False, None, no_zero_past=True))
+        self.assertFalse(passed, report)
+        self.assertLessEqual(report["output_errors"]["frames"], gate.THRESHOLD)
+        self.assertGreater(report["output_errors"]["second_clip_frames"], gate.THRESHOLD)
+
+    def test_eps_perturbation_fails_at_small_magnitude(self):
+        # The VAE's eps is per width (1e-24/D, arch.json `layer_norm_eps_by_width`);
+        # bumping it by 1e-5 fails once the fixture's activations shrink, so the
+        # per-width mechanism provably reaches every norm.
+        report, passed = self._evaluate(gate.Options("wan-vae", 1770, True, "eps"))
+        self.assertFalse(passed, report)
+        self.assertGreater(report["rel_err"], gate.THRESHOLD)
+
+    def test_weights_manifest_post_load_shape_fails_by_name(self):
+        # weights.json states STORED checkpoint shapes; the load-time transforms
+        # live in the gate. Declaring to_qkv's post-load gemm orientation instead
+        # of its stored rank-4 conv shape must fail, naming the weight.
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self._staged_repo(temp, self._wan_vae_source())
+            weights_path = repo / "tools/wan_reference/configs/wan-vae/weights.json"
+            manifest = json.loads(weights_path.read_text(encoding="utf-8"))
+            manifest["mid_attn.to_qkv"] = ["c0", "3 * c0"]
+            weights_path.write_text(json.dumps(manifest), encoding="utf-8")
+            report, passed = self._evaluate(gate.Options("wan-vae", 1770, False, None), repo)
+        self.assertFalse(passed)
+        self.assertIn("mid_attn.to_qkv", report["error"])
+        self.assertIn("stores", report["error"])
+
+    def test_zeroed_output_fails(self):
+        # misleading_success_output: the compared tensors are named with shape and
+        # numel, so a zeroed DSL output cannot hide behind a vacuous pass.
+        source = self._wan_vae_source().replace(
+            "return frames", "frames = sub(frames, frames)\n    return frames"
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self._staged_repo(temp, source)
+            report, passed = self._evaluate(gate.Options("wan-vae", 1770, False, None), repo)
+        self.assertFalse(passed, report)
+        self.assertEqual(report["compared"]["frames"]["numel"], 195840)
+        self.assertGreater(report["rel_err"], gate.THRESHOLD)
+
+    def test_clamp_in_the_dsl_path_fails(self):
+        # The reference peaks beyond [-1, 1] (asserted, in the JSON line), so a
+        # clamp anywhere in the DSL path changes values and the comparison falls.
+        source = self._wan_vae_source().replace(
+            "return frames", "return torch.clamp(frames, -1.0, 1.0)"
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            repo = self._staged_repo(temp, source)
+            report, passed = self._evaluate(gate.Options("wan-vae", 1770, False, None), repo)
+        self.assertFalse(passed, report)
+        self.assertGreater(report["rel_err"], gate.THRESHOLD)
+
+    def test_unknown_flag_is_rejected(self):
+        argv = ["reference_gate.py", "--carrier", "wan-vae", "--no-such-flag"]
+        with patch.object(sys, "argv", argv):
+            with self.assertRaises(SystemExit) as raised:
+                gate.main()
+        self.assertEqual(raised.exception.code, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

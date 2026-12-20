@@ -1,0 +1,74 @@
+{
+  "_comment": "wan-vae, the Wan2.1 VAE decoder. The config stays verbatim; it has no eps key (WanRMS_norm is F.normalize(x)·√D·gamma, autoencoder_kl_wan.py:203-211, whose 1e-12 floor over ‖x‖ equals D·eps), so layer_norm_eps is stated per norm width as 1e-24/D: 96 → 1.0416666666666666e-26, 192 → 5.208333333333333e-27, 384 → 2.6041666666666665e-27 — never collapsed to one value. Declared inputs (#1770 Model row): latent, one frame's [grid_patches, patch_dim] patch rows in (patch_y, patch_x) order with columns (dy, dx, channel) — the DiT proj_out layout the decoder keeps; state: past (one ConvCache, one region per stateful conv site, zeroed before each clip's frame 0); index: frame (0 = the clip's first latent frame → 1 video frame; later → 4). The table named latents_std holds config.latents_std itself — the RECIPROCAL of pipeline_wan.py:669's inverted row `1.0/config.latents_std`, which the pipeline divides by at :672 where the DSL multiplies. The grid params state the tiny gate's geometry (a 6x10 latent); the widths derive from base_dim·dim_mult = [384, 384, 384, 192, 96] and c0x2 is the doublers' 2·c0 output. scale_dtype bf16 per #1769 §3.4; the gate itself runs fp32.",
+  "params": [
+    {"name": "num_attention_heads", "value": 1},
+    {"name": "head_dim", "value": 384},
+    {"name": "c0", "value": 384},
+    {"name": "c1", "value": 192},
+    {"name": "c2", "value": 96},
+    {"name": "c0x2", "value": 768},
+    {"name": "h0", "value": 6},
+    {"name": "w0", "value": 10},
+    {"name": "h1", "value": 12},
+    {"name": "w1", "value": 20},
+    {"name": "h2", "value": 24},
+    {"name": "w2", "value": 40},
+    {"name": "h3", "value": 48},
+    {"name": "w3", "value": 80},
+    {"name": "out_channels", "value": 3},
+    {"name": "grid_rows", "expr": "h0 * w0"},
+    {"name": "grid_patches", "expr": "h0 * w0 / 4"},
+    {"name": "patch_dim", "expr": "4 * z_dim"},
+    {"name": "rows_x2_a", "expr": "2 * h0 * w0"},
+    {"name": "rows_x2_b", "expr": "4 * h1 * w1"},
+    {
+      "name": "layer_norm_eps_by_width",
+      "value": {
+        "96": 1.0416666666666666e-26,
+        "192": 5.208333333333333e-27,
+        "384": 2.6041666666666665e-27
+      }
+    }
+  ],
+  "scale_dtype": "bf16",
+  "element": "f32",
+  "inputs": {
+    "latent": {"shape": ["grid_patches", "patch_dim"], "kind": "rows"}
+  },
+  "state": "past",
+  "index": "frame",
+  "tables": {
+    "latents_mean": {"builder": "latents_mean", "args": ["latents_mean"]},
+    "latents_std": {
+      "builder": "latents_std",
+      "args": ["latents_std"],
+      "note": "the table holds config.latents_std itself — the reciprocal of pipeline_wan.py:669's inverted row, which the pipeline divides by at :672 where the DSL multiplies"
+    },
+    "unpatch_index": {"builder": "unpatch_index", "args": ["h0", "w0"]},
+    "frames2x_index_a": {"builder": "frames2x_index_a", "args": ["h0", "w0"]},
+    "frames2x_index_b": {"builder": "frames2x_index_b", "args": ["h1", "w1"]},
+    "up2x_index_a": {"builder": "up2x_index_a", "args": ["h0", "w0"]},
+    "up2x_index_b": {"builder": "up2x_index_b", "args": ["h1", "w1"]},
+    "up2x_index_c": {"builder": "up2x_index_c", "args": ["h2", "w2"]}
+  },
+  "safetensors_layout": {"root": "decoder"},
+  "fingerprint": "conv_in",
+  "top_level_weights": ["post_quant_conv"],
+  "weight_leaf_renames": {
+    "mid0": "mid_block.resnets.0",
+    "mid1": "mid_block.resnets.1",
+    "mid_attn": "mid_block.attentions.0",
+    "up0": "up_blocks.0",
+    "up1": "up_blocks.1",
+    "up2": "up_blocks.2",
+    "up3": "up_blocks.3",
+    "res0": "resnets.0",
+    "res1": "resnets.1",
+    "res2": "resnets.2",
+    "upa": "up_blocks.0.upsamplers.0",
+    "upb": "up_blocks.1.upsamplers.0",
+    "upc": "up_blocks.2.upsamplers.0",
+    "shortcut": "conv_shortcut",
+    "resample": "resample.1"
+  }
+}

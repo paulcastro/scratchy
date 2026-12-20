@@ -114,7 +114,10 @@ def conv3d(x, w, grid, past=None):
         full = full[:, :, full.shape[2] - (frames + kt - 1):]
     full = F.pad(full, (kw // 2, kw // 2, kh // 2, kh // 2, 0, 0))
     out = F.conv3d(full, w)
-    return out[0].permute(1, 2, 3, 0).reshape(-1, n)
+    # `.contiguous()`: the permuted conv output is often view-compatible and
+    # `reshape` then returns a transposed-stride view, which the DSL's own
+    # `reshape` op (`x.view`) refuses; a kernel writes a row-major buffer.
+    return out[0].permute(1, 2, 3, 0).reshape(-1, n).contiguous()
 
 
 def rotate(q, k, freqs):
@@ -186,6 +189,21 @@ def attention(q, k, v, bias=None):
 
 def cast(x, dtype):
     return x.to(dtype)
+
+
+def per_width_rmsnorm(x, w):
+    """The VAE's channel norm at its own width's eps: arch.json's
+    `layer_norm_eps_by_width` (1e-24/D — F.normalize's 1e-12 floor over ‖x‖
+    is D·eps, autoencoder_kl_wan.py:203-211) keys the eps by the normed
+    width; a width the table omits keeps the single STATE["rms_eps"]. The
+    same oracle shim runs underneath — only the eps varies per call."""
+    table = STATE.get("rms_eps_by_width") or {}
+    previous = STATE["rms_eps"]
+    STATE["rms_eps"] = table.get(x.shape[-1], previous)
+    try:
+        return rmsnorm(x, w)
+    finally:
+        STATE["rms_eps"] = previous
 
 
 _NEW_SHIMS = {
@@ -383,6 +401,8 @@ def make_env(bounds, weights, inputs, elements=None):
     env = {"torch": torch, "math": math}
     env.update({name: getattr(oracle, name) for name in _ORACLE_SHIMS})
     env.update(_NEW_SHIMS)
+    if STATE.get("rms_eps_by_width"):
+        env["rmsnorm"] = per_width_rmsnorm
     if elements is not None:
 
         def promoted_gemm(x, w):

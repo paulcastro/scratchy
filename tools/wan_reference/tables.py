@@ -5,6 +5,7 @@
 """Config-only tables for the Wan DSL carriers."""
 
 import math
+from collections.abc import Sequence
 
 import numpy as np
 import torch
@@ -76,5 +77,23 @@ def _up2x_index(h: int, w: int) -> RowIndex:
     return RowIndex(h * w, tuple((y // 2) * w + x // 2 for y in range(2 * h) for x in range(2 * w)))
 
 
+# One builder per table name: the doublers share one (phase, row) gather and
+# the upsamplers one nearest-2x gather, each over that site's input grid.
 frames2x_index_a = frames2x_index_b = _frames2x_index
 up2x_index_a = up2x_index_b = up2x_index_c = _up2x_index
+
+
+def latents_mean(mean: Sequence[float]) -> torch.Tensor:
+    """The VAE de-normalization shift, one [1, z_dim] row from config.latents_mean."""
+    return torch.tensor(mean, dtype=torch.float32).reshape(1, -1)
+
+
+def latents_std(std: Sequence[float]) -> torch.Tensor:
+    """The VAE de-normalization scale, one [1, z_dim] row holding config.latents_std
+    itself — the RECIPROCAL of pipeline_wan.py:669's
+    `latents_std = 1.0 / tensor(config.latents_std)`, which the pipeline divides
+    by at :672 (`latents / latents_std + latents_mean`, i.e. a multiply by
+    config.latents_std); the DSL multiplies (`row_mul(x, latents_std)`), so the
+    table the carrier multiplies by is 1/(1/config.latents_std) = config.latents_std."""
+    return torch.tensor(std, dtype=torch.float32).reshape(1, -1)
+
