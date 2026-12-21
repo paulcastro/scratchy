@@ -5,67 +5,71 @@
 mod common;
 
 use common::{
-    Buffer, Device, Dtype, dispatch_threadgroups, read_slice, shared_bytes, shared_zeroed,
+    Buffer, Device, Dtype, dispatch_threadgroups, read_slice, shared_bytes, shared_slice,
+    shared_zeroed,
 };
 use objc2_metal::MTLSize;
 use scratchy_target_metal::aot::baked_pipeline;
 use scratchy_target_metal::detect_device;
 use scratchy_target_metal::specialized_pipeline_cache::ConstantValue;
 
-// Four tap shapes × two chunk lengths × two dtypes, plus the zeroed-cache control.
-const CASES: usize = 17;
-const H: usize = 3;
-const W: usize = 5;
-const C: usize = 3;
-const N: usize = 5;
-const FRAME_ELEMENTS: usize = H * W * C;
-const CACHE_ELEMENTS: usize = 2 * FRAME_ELEMENTS;
-const THREADS: usize = 256;
+// Per tile: 16 original parity/guard cases, one stale control, and five shapes at two dtypes.
+const CASES: usize = 54;
+const TILES: [[usize; 5]; 2] = [[64, 64, 16, 2, 2], [32, 32, 16, 2, 2]];
+const STORE_THREADS: usize = 256;
 
 #[derive(Clone, Copy, Debug)]
-struct Case {
+struct Case<const H: usize, const W: usize, const C: usize, const N: usize> {
     frames: usize,
     taps: [usize; 3],
     dtype: Dtype,
+    tile: [usize; 5],
 }
 
-impl Case {
-    fn reference(self, clip: &[f32], weights: &[f32]) -> Vec<f32> {
+impl<const H: usize, const W: usize, const C: usize, const N: usize> Case<H, W, C, N> {
+    fn reference(self, clip: &[f32], weights: &[f32]) -> (Vec<f32>, Vec<f64>) {
         let [kt, kh, kw] = self.taps;
         let (ph, pw) = ((kh - 1) / 2, (kw - 1) / 2);
         let (padded_h, padded_w) = (H + 2 * ph, W + 2 * pw);
         let at = |f, h, w| ((f * padded_h + h) * padded_w + w) * C;
         // Materialize the padded clip instead of reproducing the shader's border and source
         // branches. The first output starts at time zero in this concatenated clip.
-        let mut padded = vec![0.0; clip.len() / FRAME_ELEMENTS * padded_h * padded_w * C];
+        let mut padded = vec![0.0; clip.len() / (H * W * C) * padded_h * padded_w * C];
         for (row, pixel) in clip.as_chunks::<C>().0.iter().enumerate() {
             let offset = at(row / (H * W), row / W % H + ph, row % W + pw);
             padded[offset..offset + C].copy_from_slice(pixel);
         }
         let mut out = Vec::with_capacity(self.frames * H * W * N);
+        let mut magnitudes = Vec::with_capacity(self.frames * H * W * N);
         for f in 0..self.frames {
             for h in 0..H {
                 for w in 0..W {
                     for filter in weights.chunks_exact(C * kt * kh * kw) {
                         let mut sum = 0.0;
+                        let mut magnitude = 0.0f64;
                         for (i, &weight) in filter.iter().enumerate() {
                             let c = i / (kt * kh * kw);
                             let t = i / (kh * kw) % kt;
                             let y = i / kw % kh;
                             let x = i % kw;
-                            sum += padded[at(f + t, h + y, w + x) + c] * weight;
+                            let input = padded[at(f + t, h + y, w + x) + c];
+                            sum += input * weight;
+                            magnitude += (f64::from(input) * f64::from(weight)).abs();
                         }
                         out.push(sum);
+                        magnitudes.push(magnitude);
                     }
                 }
             }
         }
-        out
+        (out, magnitudes)
     }
 
-    fn assert_matches(self, got: &[f32], want: &[f32]) {
+    fn assert_matches(self, got: &[f32], (want, magnitudes): &(Vec<f32>, Vec<f64>)) {
         assert_eq!(got.len(), want.len());
-        for (i, (&got, &want)) in got.iter().zip(want).enumerate() {
+        let [kt, kh, kw] = self.taps;
+        let k = (C * kt * kh * kw) as f64;
+        for (i, ((&got, &want), &magnitude)) in got.iter().zip(want).zip(magnitudes).enumerate() {
             let exponent =
                 i32::try_from((want.to_bits() >> 23) & 0xff).expect("8-bit exponent") - 127;
             let bf16_ulp = 2.0f64.powi(exponent.max(-126) - 7);
@@ -75,9 +79,11 @@ impl Case {
                 Dtype::F16 => 2.0f64.powi(exponent.max(-14) - 10).min(bf16_ulp),
                 Dtype::F32 => unreachable!("Conv3D has no f32 symbol"),
             };
+            // gamma_K bound: an f32 dot product of K terms in any order errs by at most K*2^-24*sum|x*w|.
+            let allowance = ulp + k * 2.0f64.powi(-24) * magnitude;
             assert!(
-                (f64::from(got) - f64::from(want)).abs() <= ulp,
-                "{self:?} element {i}: expected {want}, got {got} (one ULP = {ulp})"
+                (f64::from(got) - f64::from(want)).abs() <= allowance,
+                "{self:?} element {i}: expected {want}, got {got} (allowance = {allowance})"
             );
         }
     }
@@ -91,8 +97,13 @@ const fn size(width: usize) -> MTLSize {
     }
 }
 
-fn run_case(device: &Device, case: Case, check_stale: bool) -> Option<()> {
+fn run_case<const H: usize, const W: usize, const C: usize, const N: usize>(
+    device: &Device,
+    case: Case<H, W, C, N>,
+    check_stale: bool,
+) -> Option<()> {
     let [kt, kh, kw] = case.taps;
+    let [bm, bn, bk, wm, wn] = case.tile;
     let dtype = case.dtype;
     let uint = |slot: u16, dim| ConstantValue::uint(slot, u32::try_from(dim).expect("fixture dim"));
     let store_constants = vec![
@@ -104,6 +115,11 @@ fn run_case(device: &Device, case: Case, check_stale: bool) -> Option<()> {
     ];
     let mut constants = store_constants.clone();
     constants.extend([uint(4, N), uint(6, kh), uint(7, kw)]);
+    constants.extend(
+        (8u16..=12)
+            .zip(case.tile)
+            .map(|(slot, dim)| ConstantValue::int(slot, i32::try_from(dim).expect("fixture tile"))),
+    );
     let conv = baked_pipeline(
         device,
         "conv3d",
@@ -111,7 +127,9 @@ fn run_case(device: &Device, case: Case, check_stale: bool) -> Option<()> {
         constants,
     )
     .expect("conv3d pipeline");
-    let cache_bytes = CACHE_ELEMENTS * dtype.size_bytes();
+    let frame_elements = H * W * C;
+    let cache_elements = 2 * frame_elements;
+    let cache_bytes = cache_elements * dtype.size_bytes();
     let cache = (kt > 1).then(|| {
         let store = baked_pipeline(
             device,
@@ -131,30 +149,54 @@ fn run_case(device: &Device, case: Case, check_stale: bool) -> Option<()> {
             })
             .collect()
     };
-    let weights = values(N * C * kt * kh * kw, 301);
-    let w = shared_bytes(device, &dtype.bytes(&weights));
-    let output_elements = case.frames * H * W * N;
-    let groups = output_elements.div_ceil(THREADS);
+    let taps = kt * kh * kw;
+    let k = C * taps;
+    let weights = values(N * k, 301);
+    let mut transposed: Vec<_> = (0..N * k)
+        .map(|i| weights[(i / k * C + i % C) * taps + i / C % taps])
+        .collect();
+    let k_tail = !k.is_multiple_of(bk);
+    if k_tail {
+        // A missing K mask reads nonzero data, not an allocator's zero-fill.
+        transposed.resize(transposed.len() + bk, 1.0);
+    }
+    let w = shared_bytes(device, &dtype.bytes(&transposed));
+    let rows = case.frames * H * W;
+    let output_elements = rows * N;
+    let groups = MTLSize {
+        width: rows.div_ceil(bm),
+        height: N.div_ceil(bn),
+        depth: 1,
+    };
     let convolve = |x: &Buffer, past: Option<&Buffer>| -> Option<Vec<f32>> {
-        // Allocate the full rounded-up grid, but assert on the first row beyond the output.
-        let out = shared_zeroed(device, groups * THREADS * dtype.size_bytes());
+        // Cover the rounded-up grid even at the true row stride N, and check its first guard row.
+        let out = shared_slice(
+            device,
+            &vec![u16::MAX; groups.width * bm * N + groups.height * bn],
+        );
         let mut buffers = vec![&out, x, &w];
         buffers.extend(past); // KT=1 has no history binding at all.
-        if !dispatch_threadgroups(device, &conv, &buffers, size(groups), size(THREADS)) {
+        if !dispatch_threadgroups(device, &conv, &buffers, groups, size(wm * wn * 32)) {
             return None;
         }
         let bits = read_slice::<u16>(&out, output_elements + N);
-        assert_eq!(bits[output_elements..], [0; N], "{case:?} guard row");
+        assert_eq!(bits[output_elements..], [u16::MAX; N], "{case:?} guard row");
         Some(dtype.decode(&out, output_elements))
     };
 
-    let prefix = if cache.is_some() { CACHE_ELEMENTS } else { 0 };
-    let chunk_elements = case.frames * FRAME_ELEMENTS;
+    let prefix = if cache.is_some() { cache_elements } else { 0 };
+    let chunk_elements = case.frames * frame_elements;
     let mut clip = vec![0.0; prefix];
     for (call, seed) in [812, 1597].into_iter().enumerate() {
-        let x = values(chunk_elements, seed);
-        let input = shared_bytes(device, &dtype.bytes(&x));
+        let mut x = values(chunk_elements, seed);
         clip.extend_from_slice(&x);
+        if k_tail {
+            x.resize(
+                chunk_elements + bk.div_ceil(C * kh * kw) * frame_elements,
+                1.0,
+            );
+        }
+        let input = shared_bytes(device, &dtype.bytes(&x));
         let got = convolve(&input, cache.as_ref().map(|(past, _)| past))?;
         case.assert_matches(
             &got,
@@ -164,8 +206,8 @@ fn run_case(device: &Device, case: Case, check_stale: bool) -> Option<()> {
         if check_stale && call == 1 {
             let zeroed = shared_zeroed(device, cache_bytes);
             let stale = convolve(&input, Some(&zeroed))?;
-            let mut zero_history = vec![0.0; CACHE_ELEMENTS];
-            zero_history.extend_from_slice(&x);
+            let mut zero_history = vec![0.0; cache_elements];
+            zero_history.extend_from_slice(&x[..chunk_elements]);
             case.assert_matches(&stale, &case.reference(&zero_history, &weights));
             assert_ne!(got, stale, "second call must depend on the first chunk");
         }
@@ -177,12 +219,12 @@ fn run_case(device: &Device, case: Case, check_stale: bool) -> Option<()> {
                 device,
                 store,
                 &[past, &input],
-                size(FRAME_ELEMENTS.div_ceil(THREADS)),
-                size(THREADS),
+                size(frame_elements.div_ceil(STORE_THREADS)),
+                size(STORE_THREADS),
             ) {
                 return None;
             }
-            let tail = &clip[clip.len() - CACHE_ELEMENTS..];
+            let tail = &clip[clip.len() - cache_elements..];
             assert_eq!(
                 read_slice::<u8>(past, cache_bytes),
                 dtype.bytes(tail),
@@ -190,7 +232,60 @@ fn run_case(device: &Device, case: Case, check_stale: bool) -> Option<()> {
             );
         }
     }
+    println!(
+        "\nGPU-PASS conv3d/{}/f{}-{H}x{W}-{C}to{N}/{kt}x{kh}x{kw}/{bm}x{bn}{}",
+        dtype.tag(),
+        case.frames,
+        if check_stale {
+            "/stale_past_differs"
+        } else {
+            ""
+        }
+    );
     Some(())
+}
+
+fn run_pointwise<const H: usize, const W: usize, const C: usize, const N: usize>(
+    device: &Device,
+    dtype: Dtype,
+    tile: [usize; 5],
+) -> Option<()> {
+    let case = Case::<H, W, C, N> {
+        frames: 1,
+        taps: [1, 1, 1],
+        dtype,
+        tile,
+    };
+    run_case(device, case, false)
+}
+
+fn tile_cases(device: &Device, dtype: Dtype, tile: [usize; 5]) -> Option<usize> {
+    let mut passed = 0;
+    for frames in [1, 4] {
+        assert_ne!(frames * 3 * 5 % tile[0], 0, "must overlaunch");
+        for taps in [[3, 3, 3], [1, 3, 3], [3, 1, 1], [1, 1, 1]] {
+            let case = Case::<3, 5, 3, 5> {
+                frames,
+                taps,
+                dtype,
+                tile,
+            };
+            run_case(device, case, false)?;
+            passed += 1;
+        }
+    }
+    run_pointwise::<7, 9, 32, 64>(device, dtype, tile)?;
+    run_pointwise::<8, 8, 32, 67>(device, dtype, tile)?;
+    run_pointwise::<8, 8, 32, 3>(device, dtype, tile)?;
+    run_pointwise::<8, 8, 19, 64>(device, dtype, tile)?;
+    let multi_tile = Case::<17, 17, 96, 96> {
+        frames: 2,
+        taps: [3, 3, 3],
+        dtype,
+        tile,
+    };
+    run_case(device, multi_tile, false)?;
+    Some(passed + 5)
 }
 
 #[test]
@@ -200,25 +295,15 @@ fn conv3d_guard_row_untouched() {
         return;
     };
     let mut passed = 0;
-    for dtype in [Dtype::Bf16, Dtype::F16] {
-        for frames in [1, 4] {
-            assert_ne!(frames * H * W * N % THREADS, 0, "must overlaunch");
-            for taps in [[3, 3, 3], [1, 3, 3], [3, 1, 1], [1, 1, 1]] {
-                let case = Case {
-                    frames,
-                    taps,
-                    dtype,
-                };
-                if run_case(&dev.device, case, false).is_none() {
-                    return;
-                }
-                let [kt, kh, kw] = taps;
-                println!("\nGPU-PASS conv3d/{}/f{frames}/{kt}x{kh}x{kw}", dtype.tag());
-                passed += 1;
-            }
+    for tile in TILES {
+        for dtype in [Dtype::Bf16, Dtype::F16] {
+            let Some(count) = tile_cases(&dev.device, dtype, tile) else {
+                return;
+            };
+            passed += count;
         }
     }
-    assert_eq!(passed + 1, CASES);
+    assert_eq!(passed + TILES.len(), CASES);
 }
 
 #[test]
@@ -227,12 +312,15 @@ fn conv3d_stale_past_differs() {
         eprintln!("skipping: no Metal 4 GPU");
         return;
     };
-    let case = Case {
-        frames: 1,
-        taps: [3, 1, 1],
-        dtype: Dtype::Bf16,
-    };
-    if run_case(&dev.device, case, true).is_some() {
-        println!("\nGPU-PASS conv3d/stale_past_differs");
+    for tile in TILES {
+        let case = Case::<3, 5, 3, 5> {
+            frames: 1,
+            taps: [3, 1, 1],
+            dtype: Dtype::Bf16,
+            tile,
+        };
+        if run_case(&dev.device, case, true).is_none() {
+            return;
+        }
     }
 }
