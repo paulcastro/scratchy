@@ -65,6 +65,23 @@ def _randn(shape: tuple[int, ...], seed: int) -> torch.Tensor:
     return torch.randn(shape, generator=generator)
 
 
+def fma_reference(latent: torch.Tensor, dt_row: torch.Tensor, velocity: torch.Tensor) -> torch.Tensor:
+    """latent + dt·v rounded once to f32. The f64 product is exact (24 + 8 bits);
+    only the f64 sum can round, and rounding it again to f32 is double rounding
+    exactly when that sum lands on an f32 halfway point - refused, never guessed."""
+    a, b = latent.double(), dt_row.double() * velocity.double()
+    s = a + b
+    err = (a - (s - (s - a))) + (b - (s - a))  # two-sum: the f64 sum's rounding error
+    out = s.float()
+    gap = s - out.double()
+    neighbour = torch.nextafter(out, torch.where(gap > 0, float("inf"), float("-inf")).float())
+    halfway = (gap != 0) & (gap.abs() * 2 == (neighbour.double() - out.double()).abs())
+    if ((err != 0) & halfway).any():
+        msg = "the f64 multiply-add sits on an f32 halfway point; rounding it to f32 would double-round"
+        raise AssertionError(msg)
+    return out
+
+
 def write_bin(tensor: torch.Tensor, path: Path) -> None:
     """Raw little-endian bytes of a contiguous CPU tensor (bf16 as uint16 bits)."""
     if tensor.dtype == torch.bfloat16:
@@ -107,7 +124,7 @@ def _step_case(n: int, step: int, seed: int, sigmas: torch.Tensor) -> tuple[dict
         "latent": latent,
         "dt": dt_row.contiguous(),
         "expected_separate": expected_separate,
-        "expected_fma": (latent.double() + dt_row.double() * velocity.double()).float(),
+        "expected_fma": fma_reference(latent, dt_row, velocity),
         "expected_bf16_product": latent + (velocity * dt_row).to(torch.bfloat16).float(),
     }
     return meta, tensors
@@ -136,7 +153,7 @@ def _columnwise_case(n: int, seed: int) -> tuple[dict, dict[str, torch.Tensor]]:
         "latent": latent,
         "dt": dt_row,
         "expected_columnwise_separate": latent + velocity * dt_row,
-        "expected_columnwise_fma": (latent.double() + dt_row.double() * velocity.double()).float(),
+        "expected_columnwise_fma": fma_reference(latent, dt_row, velocity),
         "expected_first_only": latent + velocity.float() * dt_row[0, 0],
     }
     return meta, tensors

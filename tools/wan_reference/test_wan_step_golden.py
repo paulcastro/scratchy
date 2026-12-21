@@ -187,6 +187,18 @@ class WanStepGoldenTests(unittest.TestCase):
         self.assertEqual(self.manifest["sigmas"], [float(sigma) for sigma in _scheduler().sigmas])
         self.assertEqual(self.manifest["diffusers_version"], diffusers.__version__)
 
+    def test_fma_reference_refuses_double_rounding(self) -> None:
+        # 1 + dt·v = 1 + 2^-24 + 2^-55: the f64 sum rounds to the f32 midpoint
+        # 1 + 2^-24 and then to 1.0, while one rounding gives 1 + 2^-23.
+        latent = torch.tensor([[1.0]])
+        dt = torch.tensor([[float.fromhex("0x1.f81f82p-25")]])
+        velocity = torch.tensor([[1.015625]], dtype=torch.bfloat16)
+        with self.assertRaisesRegex(AssertionError, "double-round"):
+            golden.fma_reference(latent, dt, velocity)
+        # An exact midpoint is a tie, not double rounding: 1 + 2^-24 itself.
+        tie = golden.fma_reference(latent, torch.tensor([[2.0**-24]]), torch.tensor([[1.0]], dtype=torch.bfloat16))
+        self.assertEqual(tie.item(), 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()
