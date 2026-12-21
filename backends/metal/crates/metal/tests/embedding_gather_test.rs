@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Grouped `gather_rows` (`out[(g·S + s)·D + c] = x[(g·R + index[s])·D + c]`, #1769 §4)
 //! against a host gather on raw 16-bit patterns: a copy, so the output bits must equal the
-//! input bits. Shapes cover the Wan VAE's uses (§3.4): a permutation (`S = R`), the
-//! nearest-2× spatial upsample of `tables.py`'s `up2x_index_a` (`S = 4R`), the frame doubling
-//! of `frames2x_index_a` (an `S = R` interleave regroup), and an odd `G·S·D` whose guard row
-//! past the output must stay zero bits. GPU test — run with `--test-threads=1 --nocapture`
-//! (standing rule).
+//! input bits. Baked from `embedding_gather.metal` with the grouped row counts at slots
+//! 2-3; the flat vision path leaves them unset (`vision_layernorm_test.rs`). Shapes cover
+//! the Wan VAE's uses (§3.4): a permutation (`S = R`), the nearest-2× spatial upsample of
+//! `tables.py`'s `up2x_index_a` (`S = 4R`), the frame doubling of `frames2x_index_a` (an
+//! `S = R` interleave regroup), and an odd `G·S·D` whose guard row past the output must
+//! stay zero bits. GPU test — run with `--test-threads=1 --nocapture` (standing rule).
 
 mod common;
 
@@ -105,17 +106,23 @@ const fn size(width: usize) -> MTLSize {
 
 /// One case on one dtype: dispatch and read the output back with its guard row.
 fn run(device: &Device, dtype: Dtype, case: &Case, x: &[u16]) -> Option<Vec<u16>> {
-    let (g, r, s, d) = (case.groups, case.rows_in, case.rows_out, case.width);
+    let (r, s, d) = (case.rows_in, case.rows_out, case.width);
     let uint =
         |slot: u16, dim: usize| ConstantValue::uint(slot, u32::try_from(dim).expect("fixture dim"));
-    let constants = vec![uint(0, g), uint(1, r), uint(2, s), uint(3, d)];
+    // `embedding_gather.metal`'s slots: n = G·S·D, width, rows_in, rows_out.
+    let constants = vec![
+        uint(0, case.elements_out()),
+        uint(1, d),
+        uint(2, r),
+        uint(3, s),
+    ];
     let pipeline = baked_pipeline(
         device,
-        "gather_rows",
-        &format!("gather_rows_{}", dtype.tag()),
+        "embedding_gather",
+        &format!("embedding_gather_rows_{}", dtype.tag()),
         constants,
     )
-    .expect("gather_rows pipeline");
+    .expect("embedding_gather pipeline");
     let x_buf = shared_bytes(device, &bytes(x));
     let index_buf = shared_slice(device, &case.index);
     // One guard row past the output: the kernel must leave it alone.
@@ -194,7 +201,7 @@ fn gather_rows_copies_each_group() {
                 dtype.tag()
             );
             assert_eq!(got[..n].to_vec(), case.gather(&x), "{}/{name}", dtype.tag());
-            println!("\nGPU-PASS gather_rows/{}/{}", case.name, dtype.tag());
+            println!("\nGPU-PASS embedding_gather/{}/{}", case.name, dtype.tag());
             passed += 1;
         }
     }
@@ -232,5 +239,5 @@ fn gather_rows_per_group_not_global() {
         case.gather_flat(&x),
         "the table must not be applied globally"
     );
-    println!("\nGPU-PASS gather_rows/per_group_not_global");
+    println!("\nGPU-PASS embedding_gather/per_group_not_global");
 }
