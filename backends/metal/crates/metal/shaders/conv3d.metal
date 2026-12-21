@@ -11,6 +11,7 @@ SCRATCHY_CONSTANT(uint, H, 1);
 SCRATCHY_CONSTANT(uint, W, 2);
 SCRATCHY_CONSTANT(uint, C, 3);
 SCRATCHY_CONSTANT(uint, KT, 5);
+static_assert(KT <= 3, "past holds two frames");
 
 #if SCRATCHY_COMPILES(conv3d_bf16) || SCRATCHY_COMPILES(conv3d_f16)
 SCRATCHY_CONSTANT(uint, N, 4);
