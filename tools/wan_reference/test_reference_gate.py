@@ -408,6 +408,21 @@ class WanDitGateTests(unittest.TestCase):
         self.assertFalse(weights["ok"], weights)
         self.assertIn("time_embedder is torch.bfloat16", weights["failures"])
 
+    def test_mixed_elem_flip_gate1_fails_by_name(self) -> None:
+        # The final-wave one-key probe: narrowing only elements.gate1 leaves every
+        # record's op dtype f32 (the split of an f32 mod) and the velocity error at
+        # 0.0, so the number alone passes — the adaLN check falls on the received
+        # element, naming gate1, never a silent pass.
+        report, passed = self._evaluate(
+            gate.Options("wan-dit", 1770, True, None, mixed=True, elem_flip="gate1")
+        )
+        self.assertFalse(passed, report)
+        adaln = report["dtype_checks"]["adaLN_rows_float32"]
+        self.assertFalse(adaln["ok"], adaln)
+        self.assertIn("gate1 received torch.bfloat16", adaln["failures"])
+        self.assertEqual(adaln["checked"], 24)
+        self.assertLessEqual(report["rel_err"], gate.MIXED_THRESHOLD)
+
     def test_mixed_one_key_time_embedder_flip_fails_by_name(self) -> None:
         # The round-4 report's probe D: a literal arch.json edit narrowing only
         # elements.time_embedder, at small magnitude and seed 1, where the velocity

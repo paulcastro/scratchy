@@ -29,7 +29,7 @@ type Json = str | int | float | bool | None | list[Json] | dict[str, Json]
 type CarrierFn = Callable[..., torch.Tensor | tuple[torch.Tensor, ...]]
 type Input = torch.Tensor | shims.ConvCache | shims.RowIndex | Sequence[shims.RowIndex] | int | CarrierFn
 type Weight = torch.Tensor | list[torch.Tensor] | SimpleNamespace
-type Record = tuple[str, str, bool]  # (value name, the op's own dtype before coercion, cast-flag)
+type Record = tuple[str, str, bool, str]  # (value name, the op's own dtype before coercion, cast-flag, the element the consuming op receives)
 REPO: Final = Path(__file__).resolve().parents[2]
 THRESHOLD: Final = 1e-4
 MIXED_THRESHOLD: Final = 1e-3
@@ -56,7 +56,7 @@ class Options:
     mixed: bool = False
     rope_pairing: Literal["interleaved", "halves"] = "interleaved"
     adaln_elem: Literal["f32", "bf16"] = "f32"
-    elem_flip: Literal["t_freq", "time_embedder"] | None = None
+    elem_flip: Literal["t_freq", "time_embedder", "gate1"] | None = None
     no_zero_past: bool = False
     steps: int | None = None
     skip_denorm: bool = False
@@ -309,12 +309,13 @@ def load_carrier(
                 )
                 if isinstance(records, list):
                     # The inputs are values too: record each at the element the env
-                    # executed it, so a narrowed input declaration is a named failure.
-                    records.extend(
-                        (name, str(getattr(arg, "dtype", type(arg).__name__)), False)
-                        for name, arg in zip(arg_names, args)
-                        if name in elements
-                    )
+                    # executed it (coerced above, so the op's own dtype and the
+                    # received element agree) — a narrowed input declaration is a
+                    # named failure.
+                    for name, arg in zip(arg_names, args):
+                        if name in elements:
+                            dtype = str(getattr(arg, "dtype", type(arg).__name__))
+                            records.append((name, dtype, False, dtype))
             return entry(*args)
 
     run.records = records
@@ -499,35 +500,51 @@ def wan_dit_dtype_checks(records: Sequence[Record], layers: int) -> dict[str, Js
     input, the first time-embedder gemm's call-time input, the time-embedder
     weights and every adaLN value and pre-cast norm output f32, the
     time-embedder outputs f32 before temb's single narrowing, every post-cast
-    norm and residual bf16, the carried x and the velocity bf16. Each record is
-    the op's own dtype (before declared-element coercion), and the cast counts
-    are exact — a missing cast is a failure, never a silent pass: 3·layers + 1
+    norm and residual bf16, the carried x and the velocity bf16. Each record
+    carries the op's own dtype (before declared-element coercion) beside the
+    element the consuming op receives (after it), and the cast counts are
+    exact — a missing cast is a failure, never a silent pass, and so is a
+    declaration that narrows a named f32 value after the record: 3·layers + 1
     norm cast pairs, 2·layers gated-residual casts, 1 + layers carried-x
     assignments, one temb narrowing."""
 
     # shortcut: dtype checks cover named values and the first time-embedder gemm input; a cast inserted inside the DSL between named values is not detected. Upgrade when #1770 open point 3's element rule lands and the compiler states elements per op.
 
-    def check(names: tuple[str, ...], cast_result: bool, expected: int, dtype: str) -> dict[str, Json]:
+    def check(names: tuple[str, ...], cast_result: bool, expected: int, dtype: str, received_too: bool = False) -> dict[str, Json]:
+        """`received_too` pins the received element as well: a named value meant
+        to run at `dtype` fails here when its declaration narrows it after the
+        record, even though the op's own dtype matched."""
         selected = [r for r in records if r[0] in names and r[2] == cast_result]
-        failures = [f"{name} is {op_dtype}" for name, op_dtype, _ in selected if op_dtype != dtype]
+        failures = []
+        for name, op_dtype, _, received in selected:
+            if op_dtype != dtype:
+                failures.append(f"{name} is {op_dtype}")
+            elif received_too and received != dtype:
+                failures.append(f"{name} received {received}")
         if len(selected) != expected:
             failures.append(f"expected {expected} records, found {len(selected)}")
         return {"ok": not failures, "checked": len(selected), "expected": expected, "failures": failures}
 
+    f32 = str(torch.float32)
     adaln = ("mod", "shift1", "scale1", "gate1", "shift2", "scale2", "gate2", "shift", "scale")
     adaLN_rows = [r for r in records if r[0] in adaln]
+    adaln_failures = [
+        f"{name} is {op_dtype}" if op_dtype != f32 else f"{name} received {received}"
+        for name, op_dtype, _, received in adaLN_rows
+        if op_dtype != f32 or received != f32
+    ]
     return {
         "adaLN_rows_float32": {
-            "ok": all(op_dtype == str(torch.float32) for _, op_dtype, _ in adaLN_rows) and bool(adaLN_rows),
+            "ok": not adaln_failures and bool(adaLN_rows),
             "checked": len(adaLN_rows),
-            "failures": [f"{name} is {op_dtype}" for name, op_dtype, _ in adaLN_rows if op_dtype != str(torch.float32)],
+            "failures": adaln_failures,
         },
         "temb_bfloat16_after_cast": check(("temb",), True, 1, str(torch.bfloat16)),
-        "t_freq_float32": check(("t_freq",), False, 1, str(torch.float32)),
-        "time_embedder_gemm_input_float32": check(("time_embedder_gemm_input",), False, 1, str(torch.float32)),
-        "time_embedder_weights_float32": check(("time_embedder",), False, 1, str(torch.float32)),
-        "temb_float32_before_cast": check(("temb",), False, 2, str(torch.float32)),
-        "pre_cast_norm_outputs_float32": check(("n",), False, 3 * layers + 1, str(torch.float32)),
+        "t_freq_float32": check(("t_freq",), False, 1, f32, received_too=True),
+        "time_embedder_gemm_input_float32": check(("time_embedder_gemm_input",), False, 1, f32, received_too=True),
+        "time_embedder_weights_float32": check(("time_embedder",), False, 1, f32, received_too=True),
+        "temb_float32_before_cast": check(("temb",), False, 2, f32, received_too=True),
+        "pre_cast_norm_outputs_float32": check(("n",), False, 3 * layers + 1, f32, received_too=True),
         "post_cast_norms_bfloat16": check(("n",), True, 3 * layers + 1, str(torch.bfloat16)),
         "residual_results_bfloat16_after_cast": check(("x",), True, 2 * layers, str(torch.bfloat16)),
         "carried_x_bfloat16": check(("x",), False, 1 + layers, str(torch.bfloat16)),
@@ -1123,7 +1140,7 @@ def main() -> int:
     parser.add_argument("--mixed", action="store_true")
     parser.add_argument("--rope-pairing", choices=("interleaved", "halves"), default="interleaved")
     parser.add_argument("--adaln-elem", choices=("f32", "bf16"), default="f32")
-    parser.add_argument("--elem-flip", choices=("t_freq", "time_embedder"))
+    parser.add_argument("--elem-flip", choices=("t_freq", "time_embedder", "gate1"))
     parser.add_argument("--no-zero-past", action="store_true")
     parser.add_argument("--steps", type=int)
     parser.add_argument("--skip-denorm", action="store_true")

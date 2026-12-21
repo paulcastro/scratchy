@@ -446,11 +446,13 @@ def make_env(bounds, weights, inputs, elements=None):
 
         records: list = []
         # The declared weights are values too: record each at the element the env
-        # executes it, so a narrowed weight declaration is a named failure even when
-        # promotion hides it from every downstream record.
-        records.extend(
-            (name, _resolved_dtype(weights[name]), False) for name in weights if name in elements
-        )
+        # executes it (they are coerced up front, so the op's own dtype and the
+        # received element agree), so a narrowed weight declaration is a named
+        # failure even when promotion hides it from every downstream record.
+        for name in weights:
+            if name in elements:
+                dtype = _resolved_dtype(weights[name])
+                records.append((name, dtype, False, dtype))
 
         time_embedder_linear_in = getattr(weights.get("time_embedder"), "linear_in", None)
 
@@ -459,22 +461,27 @@ def make_env(bounds, weights, inputs, elements=None):
             # call order: record the dtype its input actually arrives with at call
             # time, before promotion — a cast inside the carrier between the input
             # record and this gemm shows here and nowhere else, and reordering the
-            # carrier's other gemms never misattributes it.
+            # carrier's other gemms never misattributes it. What arrives is what the
+            # gemm receives, so the record's two dtype fields agree.
             if w is time_embedder_linear_in:
-                records.append(("time_embedder_gemm_input", str(x.dtype), False))
+                dtype = str(x.dtype)
+                records.append(("time_embedder_gemm_input", dtype, False, dtype))
             return gemm_bias(x, w)
 
         def apply(value, name, cast_result=False):
             if isinstance(name, tuple):
                 return tuple(apply(item, item_name, cast_result) for item, item_name in zip(value, name))
-            # The record is the op's own dtype, before any declared-element coercion:
-            # a missing explicit cast must show up as a wrongly typed record, never
-            # be narrowed away by the declaration. An explicit cast is authoritative —
-            # its assignment is recorded, never re-coerced.
+            # Two observations per record: the op's own dtype, before any
+            # declared-element coercion — a missing explicit cast must show up as
+            # a wrongly typed record, never be narrowed away by the declaration —
+            # and the element the consuming op receives, after the coercion. An
+            # explicit cast is authoritative — its assignment is recorded, never
+            # re-coerced, so its received element is the cast's own output.
             op_dtype = str(getattr(value, "dtype", type(value).__name__))
             if not cast_result:
                 value = declared_value(value, elements[name]) if name in elements else value
-            records.append((name, op_dtype, cast_result))
+            received = str(getattr(value, "dtype", type(value).__name__))
+            records.append((name, op_dtype, cast_result, received))
             return value
 
         env["gemm"] = promoted_gemm
