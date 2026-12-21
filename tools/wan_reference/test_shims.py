@@ -2,6 +2,8 @@
 """ShimTests: each Wan shim, reached through `make_env` in its DSL call form,
 against the upstream module it stands in for."""
 
+import ast
+import inspect
 import sys
 import unittest
 from pathlib import Path
@@ -33,6 +35,23 @@ def rows(t):
 def l2norm_ref(x, w):
     """Wan's VAE RMS_norm (autoencoder_kl_wan.py:203-211, bias=False): F.normalize(x)·√D·w."""
     return F.normalize(x, dim=-1) * x.shape[-1] ** 0.5 * w
+
+
+def upstream_apply_rotary_emb():
+    """diffusers 0.43.0's own rotation, lifted verbatim from the installed pin:
+    the nested `apply_rotary_emb` WanTransformer3DModel's attention calls
+    (transformer_wan.py:104-115). The pinned oracle itself runs, never a
+    restatement here — if the pin changes, the test follows it."""
+    import diffusers.models.transformers.transformer_wan as transformer_wan
+
+    function = next(
+        node
+        for node in ast.walk(ast.parse(inspect.getsource(transformer_wan)))
+        if isinstance(node, ast.FunctionDef) and node.name == "apply_rotary_emb"
+    )
+    scope = {"torch": torch}
+    exec(compile(ast.Module(body=[function], type_ignores=[]), transformer_wan.__file__, "exec"), scope)
+    return scope["apply_rotary_emb"]
 
 
 class ShimTests(unittest.TestCase):
@@ -158,18 +177,10 @@ class ShimTests(unittest.TestCase):
         angles = torch.atan2(sin[0, :, 0, 1::2], cos[0, :, 0, 0::2]).float()
         q, k = torch.randn(f * h * w, heads * head_dim), torch.randn(f * h * w, heads * head_dim)
         env = run("(qr, kr) = rotate(q, k, freqs)\n", inputs={"q": q, "k": k, "freqs": angles})
-
-        def wan(t):
-            x = t.view(1, -1, heads, head_dim)
-            x1, x2 = x.unflatten(-1, (-1, 2)).unbind(-1)
-            c, s = cos[..., 0::2].float(), sin[..., 1::2].float()
-            out = torch.empty_like(x)
-            out[..., 0::2] = x1 * c - x2 * s
-            out[..., 1::2] = x1 * s + x2 * c
-            return out.reshape(t.shape)
-
-        self.close(env["qr"], wan(q))
-        self.close(env["kr"], wan(k))
+        apply_rotary_emb = upstream_apply_rotary_emb()
+        for got, x in ((env["qr"], q), (env["kr"], k)):
+            want = apply_rotary_emb(x.view(1, -1, heads, head_dim), cos, sin).reshape(x.shape)
+            self.close(got, want)
 
     def umt5(self, n):
         cfg = UMT5Config(d_model=32, d_kv=8, num_heads=4, relative_attention_num_buckets=32,
@@ -225,9 +236,12 @@ class ShimTests(unittest.TestCase):
         self.assertFalse(torch.allclose(got, want, atol=1e-4))
 
     def test_cast(self):
+        # Values, not just the dtype: on nonzero input the shim must be bit-exact
+        # against torch's own .to() — a zeros_like mutant fails here.
         x = torch.randn(3, 4)
         y = run("y = cast(x, bf16)\n", inputs={"x": x})["y"]
         self.assertEqual(y.dtype, torch.bfloat16)
+        self.assertTrue(torch.equal(y, x.to(torch.bfloat16)))
 
 
 class VaeNormTests(unittest.TestCase):

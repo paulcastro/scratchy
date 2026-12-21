@@ -1,4 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
+# Derived from scratchy #1769 §4; diffusers 0.43.0 (423ab905) models/
+# transformers/transformer_wan.py:98-100,104-115 (unflatten to heads; the nested
+# `apply_rotary_emb` — the adjacent-pair rotation `rotate` runs), models/
+# attention_dispatch.py:3821-3855 (the native backend the 3-argument `attention`
+# mirrors: permute to heads, SDPA, back), models/autoencoders/autoencoder_kl_wan.py
+# :135-177 (WanCausalConv3d — the causal pad and two-frame cache prepend
+# `conv3d` and its ConvCache regions restate), :202-211 (WanRMS_norm, whose
+# F.normalize·√D the per-width eps keys) and :273-294 (the decoder feat_cache
+# "Rep" path the zeroed regions mirror), models/normalization.py:84-93
+# (FP32LayerNorm, the f32 view `modulated_norm` runs); transformers 5.27.1
+# (7c104998) models/umt5/modeling_umt5.py:209-210 (unscaled scores), :233-278
+# (the bidirectional relative-position bucket) and :280-290 (compute_bias).
+# The promoted rmsnorm matches torch 2.12.0 RMSNorm.forward (normalization.py:423-427),
+# executed at the promoted dtype. The conv, pad and cast shims delegate to
+# torch's own F.conv3d, F.pad and Tensor.to.
 """Torch shims for the Wan DSL carriers (#1769 §4), and the one env they run in.
 
 The oracle `golden_gen_carrier.py` stays the source of the shared shims; this
@@ -23,20 +38,10 @@ _spec = importlib.util.spec_from_file_location("golden_gen_carrier", _ORACLE_PAT
 oracle = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(oracle)
 
-embed = oracle.embed
-gemm = oracle.gemm
+# The live inherited bindings: `rmsnorm` runs under the per-width and promoted
+# wrappers, and STATE is the shared shim state. Every other inherited op reaches
+# the carriers only through the _ORACLE_SHIMS registry below.
 rmsnorm = oracle.rmsnorm
-mean = oracle.mean
-sub = oracle.sub
-add = oracle.add
-bias_add = oracle.bias_add
-silu = oracle.silu
-gelu = oracle.gelu
-split = oracle.split
-concat = oracle.concat
-reshape = oracle.reshape
-scalar_weight_mul = oracle.scalar_weight_mul
-scalar = oracle.scalar
 STATE = oracle.STATE
 
 _ORACLE_SHIMS = (
@@ -121,7 +126,7 @@ def conv3d(x, w, grid, past=None):
 
 
 def rotate(q, k, freqs):
-    """Adjacent-pair rotation (transformer_wan.py:109-118): pair (2i, 2i+1) turns by freqs[:, i]."""
+    """Adjacent-pair rotation (transformer_wan.py:104-115): pair (2i, 2i+1) turns by freqs[:, i]."""
     cos, sin = torch.cos(freqs), torch.sin(freqs)
 
     def turn(t):
