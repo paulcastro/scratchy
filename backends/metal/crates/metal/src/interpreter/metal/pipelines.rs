@@ -62,7 +62,9 @@ use crate::specialized_pipeline_cache::{ConstantValue, PipelineKey, SpecializedP
 use crate::stream::MetalStreamError;
 use scratchy_ir::CanonicalParams;
 
-use super::lowered::{DispatchShape, GemmDims, KernelId, LoweredCommand, MetalDtype};
+use super::lowered::{
+    ActivationWidth, DispatchShape, GemmDims, KernelId, LoweredCommand, MetalDtype,
+};
 use crate::tape::constants::TapeVariant;
 
 /// Outputs one threadgroup of the dense GEMV computes (MLX's `blockM`): the fewest a GEMV
@@ -133,6 +135,40 @@ impl GemmBody {
     /// Every body a bake fans a GEMM command over: the device picks one at load
     /// ([`gemm_body`]).
     pub const ALL: [Self; 3] = [Self::Tile, Self::Blocked, Self::Nax];
+}
+
+/// The body a baked causal Conv3D dispatch runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Conv3dBody {
+    Direct,
+    Steel64,
+    Steel32,
+}
+
+/// The steel bodies' baked tile slots (BM, BN, BK, WM, WN).
+const STEEL64_TILE: [i32; 5] = [64, 64, 16, 2, 2];
+const STEEL32_TILE: [i32; 5] = [32, 32, 16, 2, 2];
+
+impl Conv3dBody {
+    /// Baked tile slots (BM, BN, BK, WM, WN); the direct body has none.
+    pub const fn tile(self) -> Option<[i32; 5]> {
+        match self {
+            Self::Direct => None,
+            Self::Steel64 => Some(STEEL64_TILE),
+            Self::Steel32 => Some(STEEL32_TILE),
+        }
+    }
+}
+
+/// The body a conv whose `[F·H·W, N]` output is `n` columns wide runs: direct when `n` is below
+/// the narrowest steel tile's BN (most of every output tile would be masked off), otherwise the
+/// 64 tile.
+pub fn conv3d_body(n: ActivationWidth) -> Conv3dBody {
+    if n.get() < STEEL32_TILE[1].unsigned_abs() {
+        Conv3dBody::Direct
+    } else {
+        Conv3dBody::Steel64
+    }
 }
 
 // The lowering bakes each command's library, function and constants onto its `LoweredCommand`
@@ -338,6 +374,16 @@ mod tests {
         // Without the unit: the simdgroup pair's law alone.
         assert_eq!(gemm_body(4096, 256, 2048, false), GemmBody::Blocked);
         assert_eq!(gemm_body(64, 256, 2048, false), GemmBody::Tile);
+    }
+
+    #[test]
+    fn conv3d_body_picks_direct_below_the_narrowest_tile() {
+        // N = 3 is below the narrowest tile's BN; the boundary is that BN itself.
+        let bn = Conv3dBody::Steel32.tile().expect("a steel tile")[1].unsigned_abs();
+        let body = |n| conv3d_body(ActivationWidth::of_cols(n));
+        assert_eq!(body(3), Conv3dBody::Direct);
+        assert_eq!(body(bn - 1), Conv3dBody::Direct);
+        assert_eq!(body(bn), Conv3dBody::Steel64);
     }
 
     /// The NAX body's pipeline names the NAX library's kernel at its own constant slots: K, N, M

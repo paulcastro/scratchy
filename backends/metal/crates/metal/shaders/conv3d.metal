@@ -140,6 +140,77 @@ SCRATCHY_KERNEL(conv3d_bf16, conv3d_impl<bfloat>)
 SCRATCHY_KERNEL(conv3d_f16, conv3d_impl<half>)
 #endif
 
+#if SCRATCHY_COMPILES(conv3d_direct_bf16) || SCRATCHY_COMPILES(conv3d_direct_f16)
+SCRATCHY_CONSTANT(uint, N, 4);
+SCRATCHY_CONSTANT(uint, KH, 6);
+SCRATCHY_CONSTANT(uint, KW, 7);
+
+// #1770 declaration (SCRATCHY_DECLARE, feat/generated-forward; a comment on main, whose baked.h has none):
+// SCRATCHY_DECLARE(Conv3dDirect,
+//     symbol(conv3d_direct_{act}),
+//     claims(conv3d(x, w, past) -> out),
+//     bind(F = frames, H = h, W = w, C = c, N = n, KT = kt, KH = kh, KW = kw),
+//     grid(div_ceil(F * H * W * N, 256), 1, 1),
+//     threads(256, 1, 1),
+//     writes(past),
+//     after(Conv3dStorePast))
+//
+// Direct body: taps outside, channels inside, reading the same (n, t, kh, kw, c) weights as steel.
+template <typename T>
+[[kernel]] void conv3d_direct_impl(
+    device T* out        [[buffer(0)]],
+    device const T* x    [[buffer(1)]],
+    device const T* w    [[buffer(2)]],
+    device const T* past [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= F * H * W * N) {
+        return;
+    }
+
+    const uint n = gid % N;
+    const uint row = gid / N;
+    const uint f = row / (H * W);
+    const int h = int(row / W % H);
+    const int col = int(row % W);
+    const uint K = KT * KH * KW * C;
+
+    float acc = 0.0f;
+    for (uint t = 0; t < KT; ++t) {
+        const int frame = int(f) + int(t) - int(KT - 1);
+        // A one-tap temporal kernel never uses past. Earlier frames are zero.
+        if (frame < -2) {
+            continue;
+        }
+        device const T* input = (KT > 1 && frame < 0)
+            ? past + uint(frame + 2) * H * W * C
+            : x + uint(frame) * H * W * C;
+        for (uint kh = 0; kh < KH; ++kh) {
+            const int ih = h + int(kh) - int((KH - 1) / 2);
+            if (ih < 0 || ih >= int(H)) {
+                continue;
+            }
+            for (uint kw = 0; kw < KW; ++kw) {
+                const int iw = col + int(kw) - int((KW - 1) / 2);
+                if (iw < 0 || iw >= int(W)) {
+                    continue;
+                }
+                // Channels innermost: x and w both read C contiguous values per tap.
+                device const T* xs = input + (uint(ih) * W + uint(iw)) * C;
+                device const T* ws = w + n * K + ((t * KH + kh) * KW + kw) * C;
+                for (uint c = 0; c < C; ++c) {
+                    acc = fma(float(xs[c]), float(ws[c]), acc);
+                }
+            }
+        }
+    }
+    out[gid] = T(acc);
+}
+
+SCRATCHY_KERNEL(conv3d_direct_bf16, conv3d_direct_impl<bfloat>)
+SCRATCHY_KERNEL(conv3d_direct_f16, conv3d_direct_impl<half>)
+#endif
+
 // #1770 declaration (SCRATCHY_DECLARE, feat/generated-forward; a comment on main, whose baked.h has none):
 // SCRATCHY_DECLARE(Conv3dStorePast,
 //     symbol(conv3d_store_past_{act}),

@@ -11,11 +11,13 @@ use common::{
 use objc2_metal::MTLSize;
 use scratchy_target_metal::aot::baked_pipeline;
 use scratchy_target_metal::detect_device;
+use scratchy_target_metal::interpreter::metal::pipelines::Conv3dBody;
 use scratchy_target_metal::specialized_pipeline_cache::ConstantValue;
 
-// Per tile: 16 original parity/guard cases, one stale control, and five shapes at two dtypes.
-const CASES: usize = 54;
-const TILES: [[usize; 5]; 2] = [[64, 64, 16, 2, 2], [32, 32, 16, 2, 2]];
+// 13 shapes at two dtypes per body, plus one stale-history control per steel tile.
+const CASES: usize = 80;
+const STEEL_BODIES: [Conv3dBody; 2] = [Conv3dBody::Steel64, Conv3dBody::Steel32];
+const DIRECT_THREADS: usize = 256;
 const STORE_THREADS: usize = 256;
 
 #[derive(Clone, Copy, Debug)]
@@ -23,7 +25,7 @@ struct Case<const H: usize, const W: usize, const C: usize, const N: usize> {
     frames: usize,
     taps: [usize; 3],
     dtype: Dtype,
-    tile: [usize; 5],
+    body: Conv3dBody,
 }
 
 impl<const H: usize, const W: usize, const C: usize, const N: usize> Case<H, W, C, N> {
@@ -103,7 +105,6 @@ fn run_case<const H: usize, const W: usize, const C: usize, const N: usize>(
     check_stale: bool,
 ) -> Option<()> {
     let [kt, kh, kw] = case.taps;
-    let [bm, bn, bk, wm, wn] = case.tile;
     let dtype = case.dtype;
     let uint = |slot: u16, dim| ConstantValue::uint(slot, u32::try_from(dim).expect("fixture dim"));
     let store_constants = vec![
@@ -115,15 +116,46 @@ fn run_case<const H: usize, const W: usize, const C: usize, const N: usize>(
     ];
     let mut constants = store_constants.clone();
     constants.extend([uint(4, N), uint(6, kh), uint(7, kw)]);
-    constants.extend(
-        (8u16..=12)
-            .zip(case.tile)
-            .map(|(slot, dim)| ConstantValue::int(slot, i32::try_from(dim).expect("fixture tile"))),
-    );
+    let rows = case.frames * H * W;
+    let output_elements = rows * N;
+    let (symbol, label, groups, threads, guard_elements, k_tile) = match case.body.tile() {
+        Some(tile) => {
+            constants.extend(
+                (8u16..=12)
+                    .zip(tile)
+                    .map(|(slot, dim)| ConstantValue::int(slot, dim)),
+            );
+            let [bm, bn, bk, wm, wn] = tile.map(|dim| usize::try_from(dim).expect("positive tile"));
+            let groups = MTLSize {
+                width: rows.div_ceil(bm),
+                height: N.div_ceil(bn),
+                depth: 1,
+            };
+            (
+                "conv3d",
+                format!("{bm}x{bn}"),
+                groups,
+                size(wm * wn * 32),
+                groups.width * bm * N + groups.height * bn,
+                Some(bk),
+            )
+        }
+        None => {
+            let groups = size(output_elements.div_ceil(DIRECT_THREADS));
+            (
+                "conv3d_direct",
+                String::from("direct"),
+                groups,
+                size(DIRECT_THREADS),
+                groups.width * DIRECT_THREADS + N,
+                None,
+            )
+        }
+    };
     let conv = baked_pipeline(
         device,
         "conv3d",
-        &format!("conv3d_{}", dtype.tag()),
+        &format!("{symbol}_{}", dtype.tag()),
         constants,
     )
     .expect("conv3d pipeline");
@@ -155,28 +187,18 @@ fn run_case<const H: usize, const W: usize, const C: usize, const N: usize>(
     let mut transposed: Vec<_> = (0..N * k)
         .map(|i| weights[(i / k * C + i % C) * taps + i / C % taps])
         .collect();
-    let k_tail = !k.is_multiple_of(bk);
-    if k_tail {
+    let k_tail = k_tile.filter(|&bk| !k.is_multiple_of(bk));
+    if let Some(bk) = k_tail {
         // A missing K mask reads nonzero data, not an allocator's zero-fill.
         transposed.resize(transposed.len() + bk, 1.0);
     }
     let w = shared_bytes(device, &dtype.bytes(&transposed));
-    let rows = case.frames * H * W;
-    let output_elements = rows * N;
-    let groups = MTLSize {
-        width: rows.div_ceil(bm),
-        height: N.div_ceil(bn),
-        depth: 1,
-    };
     let convolve = |x: &Buffer, past: Option<&Buffer>| -> Option<Vec<f32>> {
         // Cover the rounded-up grid even at the true row stride N, and check its first guard row.
-        let out = shared_slice(
-            device,
-            &vec![u16::MAX; groups.width * bm * N + groups.height * bn],
-        );
+        let out = shared_slice(device, &vec![u16::MAX; guard_elements]);
         let mut buffers = vec![&out, x, &w];
         buffers.extend(past); // KT=1 has no history binding at all.
-        if !dispatch_threadgroups(device, &conv, &buffers, groups, size(wm * wn * 32)) {
+        if !dispatch_threadgroups(device, &conv, &buffers, groups, threads) {
             return None;
         }
         let bits = read_slice::<u16>(&out, output_elements + N);
@@ -190,7 +212,7 @@ fn run_case<const H: usize, const W: usize, const C: usize, const N: usize>(
     for (call, seed) in [812, 1597].into_iter().enumerate() {
         let mut x = values(chunk_elements, seed);
         clip.extend_from_slice(&x);
-        if k_tail {
+        if let Some(bk) = k_tail {
             x.resize(
                 chunk_elements + bk.div_ceil(C * kh * kw) * frame_elements,
                 1.0,
@@ -233,7 +255,7 @@ fn run_case<const H: usize, const W: usize, const C: usize, const N: usize>(
         }
     }
     println!(
-        "\nGPU-PASS conv3d/{}/f{}-{H}x{W}-{C}to{N}/{kt}x{kh}x{kw}/{bm}x{bn}{}",
+        "\nGPU-PASS conv3d/{}/f{}-{H}x{W}-{C}to{N}/{kt}x{kh}x{kw}/{label}{}",
         dtype.tag(),
         case.frames,
         if check_stale {
@@ -248,41 +270,46 @@ fn run_case<const H: usize, const W: usize, const C: usize, const N: usize>(
 fn run_pointwise<const H: usize, const W: usize, const C: usize, const N: usize>(
     device: &Device,
     dtype: Dtype,
-    tile: [usize; 5],
+    body: Conv3dBody,
 ) -> Option<()> {
     let case = Case::<H, W, C, N> {
         frames: 1,
         taps: [1, 1, 1],
         dtype,
-        tile,
+        body,
     };
     run_case(device, case, false)
 }
 
-fn tile_cases(device: &Device, dtype: Dtype, tile: [usize; 5]) -> Option<usize> {
+fn tile_cases(device: &Device, dtype: Dtype, body: Conv3dBody) -> Option<usize> {
     let mut passed = 0;
-    for frames in [1, 4] {
-        assert_ne!(frames * 3 * 5 % tile[0], 0, "must overlaunch");
+    for frames in [1usize, 4] {
+        let rows = frames * 3 * 5;
+        let tail = match body.tile() {
+            Some([bm, ..]) => rows % usize::try_from(bm).expect("positive BM"),
+            None => rows * 5 % DIRECT_THREADS,
+        };
+        assert_ne!(tail, 0, "must overlaunch {body:?}");
         for taps in [[3, 3, 3], [1, 3, 3], [3, 1, 1], [1, 1, 1]] {
             let case = Case::<3, 5, 3, 5> {
                 frames,
                 taps,
                 dtype,
-                tile,
+                body,
             };
             run_case(device, case, false)?;
             passed += 1;
         }
     }
-    run_pointwise::<7, 9, 32, 64>(device, dtype, tile)?;
-    run_pointwise::<8, 8, 32, 67>(device, dtype, tile)?;
-    run_pointwise::<8, 8, 32, 3>(device, dtype, tile)?;
-    run_pointwise::<8, 8, 19, 64>(device, dtype, tile)?;
+    run_pointwise::<7, 9, 32, 64>(device, dtype, body)?;
+    run_pointwise::<8, 8, 32, 67>(device, dtype, body)?;
+    run_pointwise::<8, 8, 32, 3>(device, dtype, body)?;
+    run_pointwise::<8, 8, 19, 64>(device, dtype, body)?;
     let multi_tile = Case::<17, 17, 96, 96> {
         frames: 2,
         taps: [3, 3, 3],
         dtype,
-        tile,
+        body,
     };
     run_case(device, multi_tile, false)?;
     Some(passed + 5)
@@ -295,15 +322,15 @@ fn conv3d_guard_row_untouched() {
         return;
     };
     let mut passed = 0;
-    for tile in TILES {
+    for body in STEEL_BODIES.into_iter().chain([Conv3dBody::Direct]) {
         for dtype in [Dtype::Bf16, Dtype::F16] {
-            let Some(count) = tile_cases(&dev.device, dtype, tile) else {
+            let Some(count) = tile_cases(&dev.device, dtype, body) else {
                 return;
             };
             passed += count;
         }
     }
-    assert_eq!(passed + TILES.len(), CASES);
+    assert_eq!(passed + STEEL_BODIES.len(), CASES);
 }
 
 #[test]
@@ -312,12 +339,12 @@ fn conv3d_stale_past_differs() {
         eprintln!("skipping: no Metal 4 GPU");
         return;
     };
-    for tile in TILES {
+    for body in STEEL_BODIES {
         let case = Case::<3, 5, 3, 5> {
             frames: 1,
             taps: [3, 1, 1],
             dtype: Dtype::Bf16,
-            tile,
+            body,
         };
         if run_case(&dev.device, case, true).is_none() {
             return;
