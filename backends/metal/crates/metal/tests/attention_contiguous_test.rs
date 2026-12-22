@@ -13,6 +13,7 @@ use scratchy_target_metal::specialized_pipeline_cache::ConstantValue;
 const CASES: usize = 32; // Four shapes × four head dims × two dtypes.
 const HEADS: usize = 2;
 const QUERY_TILE: usize = 32;
+const THREADS: usize = 128;
 const HEAD_DIMS: [u16; 4] = [64, 96, 128, 256];
 const DTYPES: [Dtype; 2] = [Dtype::Bf16, Dtype::F16];
 const FULL_KEY_TILES: [(usize, usize); 3] = [(64, 64), (4096, 512), (1950, 512)];
@@ -142,6 +143,8 @@ impl Case {
                 uint(2, HEADS),
                 ConstantValue::uint(3, u32::from(self.bd)),
                 ConstantValue::float(4, 1.0 / f32::from(self.bd).sqrt()),
+                uint(5, QUERY_TILE),
+                uint(6, THREADS),
             ],
         )
         .expect("contiguous attention pipeline");
@@ -165,7 +168,7 @@ impl Case {
                     depth: 1,
                 },
                 MTLSize {
-                    width: 128,
+                    width: THREADS,
                     height: 1,
                     depth: 1,
                 },

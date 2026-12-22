@@ -49,17 +49,17 @@ SCRATCHY_CONSTANT(uint, TK, 1);
 SCRATCHY_CONSTANT(uint, HEADS, 2);
 SCRATCHY_CONSTANT(uint, HEAD_DIM, 3);
 SCRATCHY_CONSTANT(float, SCALE, 4);
-
-constant constexpr short QUERY_TILE = 32;
-constant constexpr short THREADS = 128;
+SCRATCHY_CONSTANT(uint, QUERY_TILE, 5);
+SCRATCHY_CONSTANT(uint, THREADS, 6);
 
 // #1770 declaration (SCRATCHY_DECLARE, feat/generated-forward; a comment on main, whose baked.h has none):
 // SCRATCHY_DECLARE(AttentionContiguous,
 //     symbol(attention_contiguous_{act}),
 //     claims(attention(q, k, v) -> out),
-//     bind(TQ = query_rows, TK = key_rows, HEADS = heads, HEAD_DIM = head_dim, SCALE = scale),
-//     grid(div_ceil(TQ, 32), HEADS, 1),
-//     threads(128, 1, 1))
+//     bind(TQ = query_rows, TK = key_rows, HEADS = heads, HEAD_DIM = head_dim, SCALE = scale,
+//          QUERY_TILE = query_tile, THREADS = threads),
+//     grid(div_ceil(TQ, QUERY_TILE), HEADS, 1),
+//     threads(THREADS, 1, 1))
 template <typename T, short BD, short BK>
 [[kernel, max_total_threads_per_threadgroup(THREADS)]]
 void attention_contiguous_impl(
@@ -71,7 +71,11 @@ void attention_contiguous_impl(
     ushort group [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
   static_assert(TK > 0 && HEADS > 0, "attention needs a key and a head");
-  constexpr short FRAG = 8;
+  using Frag = typename MMATile<float, 1, 1>::MMAFrag_t;
+  constexpr short FRAG = Frag::kFragRows;
+  constexpr short SIMD_LANES = Frag::kFragRows * Frag::kFragCols / Frag::kElemsPerFrag;
+  static_assert(THREADS == QUERY_TILE / FRAG * SIMD_LANES && QUERY_TILE % FRAG == 0,
+                "one simdgroup per FRAG query rows");
   constexpr short D_FRAGS = BD / FRAG;
   constexpr short K_FRAGS = BK / FRAG;
   constexpr short PAD = 16 / sizeof(T);
@@ -101,8 +105,7 @@ void attention_contiguous_impl(
     load_q.load_safe(short2(BD, q_rows));
   }
 
-  // Four SIMD groups own eight Q rows each; each scans the same K/V tile.
-  using Frag = BaseMMAFrag<float, FRAG, FRAG>;
+  // Each SIMD group owns FRAG Q rows; each scans the same K/V tile.
   const short2 xy = Frag::get_coord(lane);
   const short row = group * FRAG + xy.y;
   MMATile<float, 1, D_FRAGS> numerator;
