@@ -14,8 +14,9 @@ use scratchy_target_metal::detect_device;
 use scratchy_target_metal::interpreter::metal::pipelines::Conv3dBody;
 use scratchy_target_metal::specialized_pipeline_cache::ConstantValue;
 
-// 13 shapes at two dtypes per body, plus one stale-history control per steel tile.
-const CASES: usize = 80;
+// 13 shapes at two dtypes per body, two more per steel tile and dtype,
+// plus one stale-history control per steel tile.
+const CASES: usize = 88;
 const STEEL_BODIES: [Conv3dBody; 2] = [Conv3dBody::Steel64, Conv3dBody::Steel32];
 const DIRECT_THREADS: usize = 256;
 const STORE_THREADS: usize = 256;
@@ -312,7 +313,27 @@ fn tile_cases(device: &Device, dtype: Dtype, body: Conv3dBody) -> Option<usize> 
         body,
     };
     run_case(device, multi_tile, false)?;
-    Some(passed + 5)
+    passed += 5;
+    if body.tile().is_some() {
+        // C=20 splits taps across K tiles and leaves 12 valid columns in the last tile.
+        let vector_k_tail = Case::<5, 7, 20, 35> {
+            frames: 2,
+            taps: [3, 3, 3],
+            dtype,
+            body,
+        };
+        run_case(device, vector_k_tail, false)?;
+        // One vector per spatial tap; KT=1 must run without a past buffer.
+        let single_vector = Case::<5, 7, 4, 33> {
+            frames: 1,
+            taps: [1, 3, 3],
+            dtype,
+            body,
+        };
+        run_case(device, single_vector, false)?;
+        passed += 2;
+    }
+    Some(passed)
 }
 
 #[test]

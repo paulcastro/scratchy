@@ -81,48 +81,118 @@ void conv3d_impl(
     constexpr short ld = CONV_BK + 16 / sizeof(T);
     constexpr int threads = CONV_WM * CONV_WN * 32;
     static_assert(threads % CONV_BK == 0, "each loader row needs a whole K tile");
+    constexpr int VEC = 8 / sizeof(T);
+    static_assert(CONV_BK % VEC == 0 && ld % VEC == 0, "A tile rows need whole vectors");
+    constexpr int vec_cols = CONV_BK / VEC;
+    constexpr int row_stride = threads / vec_cols;
+    constexpr int ROWS = CONV_BM / row_stride;
+    static_assert(threads % vec_cols == 0 && CONV_BM % row_stride == 0,
+                  "A tile vectors must divide evenly across threads");
+    using InputVector = metal::vec<T, VEC>;
     using MMA = mlx::steel::BlockMMA<
         T, T, CONV_BM, CONV_BN, CONV_BK, CONV_WM, CONV_WN, false, true, ld, ld>;
     using WeightLoader = mlx::steel::BlockLoader<T, CONV_BN, CONV_BK, ld, 1, threads>;
-    threadgroup T a[CONV_BM * ld];
+    alignas(InputVector) threadgroup T a[CONV_BM * ld];
     threadgroup T b[CONV_BN * ld];
 
     const uint m0 = block.x * CONV_BM;
     const uint n0 = block.y * CONV_BN;
     const short m_rows = short(min(uint(CONV_BM), F * H * W - m0));
     const short n_rows = short(min(uint(CONV_BN), N - n0));
-    constexpr uint K = KT * KH * KW * C;
+    constexpr uint spatial_taps = KH * KW;
+    constexpr uint K = KT * spatial_taps * C;
+    constexpr uint mask_bits = sizeof(uint) * 8;
+    constexpr uint mask_words = (spatial_taps + mask_bits - 1) / mask_bits;
+    constexpr uint tap_step = CONV_BK / C;
+    constexpr uint channel_step = CONV_BK % C;
     const int tid = group * 32 + lane;
-    const int k_lane = tid % CONV_BK;
+    const int vec_row = tid / vec_cols;
+    const int vec_col = (tid % vec_cols) * VEC;
+    uint vec_tap = uint(vec_col) / C;
+    uint channel = uint(vec_col) % C;
+    device const T* row_base[ROWS][KT];
+    uint spatial_mask[ROWS][mask_words] = {};
+    if constexpr (C % VEC == 0) {
+        STEEL_PRAGMA_UNROLL
+        for (int i = 0; i < ROWS; ++i) {
+            const int r = vec_row + i * row_stride;
+            if (r >= m_rows) {
+                continue;
+            }
+            const uint row = m0 + r;
+            const int frame = int(row / (H * W));
+            const uint h = row / W % H;
+            const uint col = row % W;
+            STEEL_PRAGMA_UNROLL
+            for (uint tap = 0; tap < spatial_taps; ++tap) {
+                const int ih = int(h) + int(tap / KW) - int((KH - 1) / 2);
+                const int iw = int(col) + int(tap % KW) - int((KW - 1) / 2);
+                const bool valid = uint(ih) < H && uint(iw) < W;
+                spatial_mask[i][tap / mask_bits] |= uint(valid) << (tap % mask_bits);
+            }
+            STEEL_PRAGMA_UNROLL
+            for (uint t = 0; t < KT; ++t) {
+                const int source = frame + int(t) - int(KT - 1);
+                const bool cached = KT > 1 && source < 0;
+                const uint source_frame = uint(cached ? source + 2 : source);
+                device const T* input = cached ? past : x;
+                // Anchor at the in-bounds output pixel; apply the signed tap offset only on a hit.
+                row_base[i][t] = input + ((size_t(source_frame) * H + h) * W + col) * C;
+            }
+        }
+    }
     MMA mma(group, lane);
     WeightLoader load_b(w + size_t(n0) * K, K, b, group, lane);
 
     for (uint k0 = 0; k0 < K; k0 += CONV_BK) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const short k_cols = short(min(uint(CONV_BK), K - k0));
-        // Gather only this tile of the logical im2col matrix. Adjacent K lanes
-        // read adjacent channels wherever the run stays within one tap.
-        const uint k = k0 + k_lane;
-        const uint tap = k / C;
-        const uint c = k % C;
-        const int dt = int(tap / (KH * KW)) - int(KT - 1);
-        const int dh = int(tap / KW % KH) - int((KH - 1) / 2);
-        const int dw = int(tap % KW) - int((KW - 1) / 2);
-        for (int r = tid / CONV_BK; r < CONV_BM; r += threads / CONV_BK) {
-            const uint row = m0 + r;
-            const int frame = int(row / (H * W)) + dt;
-            const int ih = int(row / W % H) + dh;
-            const int iw = int(row % W) + dw;
-            T value = T(0);
-            if (r < m_rows && k_lane < k_cols && ih >= 0 && ih < int(H) &&
-                iw >= 0 && iw < int(W)) {
-                // KT <= 3 bounds negative frames to -2 and -1. KT=1 never binds past.
-                const bool cached = KT > 1 && frame < 0;
-                device const T* input = cached ? past : x;
-                const uint source_frame = uint(cached ? frame + 2 : frame);
-                value = input[((size_t(source_frame) * H + uint(ih)) * W + uint(iw)) * C + c];
+        if constexpr (C % VEC == 0) {
+            const uint t = vec_tap / spatial_taps;
+            const uint tap = vec_tap % spatial_taps;
+            const uint tap_bit = uint(1) << (tap % mask_bits);
+            const int dh = int(tap / KW) - int((KH - 1) / 2);
+            const int dw = int(tap % KW) - int((KW - 1) / 2);
+            const int offset = (dh * int(W) + dw) * int(C) + int(channel);
+            STEEL_PRAGMA_UNROLL
+            for (int i = 0; i < ROWS; ++i) {
+                InputVector value(T(0));
+                // C and BK are vector multiples, so even the last K tile has no partial vectors.
+                if (vec_col < k_cols && (spatial_mask[i][tap / mask_bits] & tap_bit)) {
+                    value = *reinterpret_cast<device const InputVector*>(row_base[i][t] + offset);
+                }
+                const int r = vec_row + i * row_stride;
+                *reinterpret_cast<threadgroup InputVector*>(a + r * ld + vec_col) = value;
             }
-            a[r * ld + k_lane] = value;
+            // Advance in tap-major K by one baked BK, carrying across channel runs.
+            channel += channel_step;
+            const bool carry = channel >= C;
+            channel -= carry ? C : 0;
+            vec_tap += tap_step + uint(carry);
+        } else {
+            const int k_lane = tid % CONV_BK;
+            const uint k = k0 + k_lane;
+            const uint tap = k / C;
+            const uint c = k % C;
+            const int dt = int(tap / (KH * KW)) - int(KT - 1);
+            const int dh = int(tap / KW % KH) - int((KH - 1) / 2);
+            const int dw = int(tap % KW) - int((KW - 1) / 2);
+            for (int r = tid / CONV_BK; r < CONV_BM; r += threads / CONV_BK) {
+                const uint row = m0 + r;
+                const int frame = int(row / (H * W)) + dt;
+                const int ih = int(row / W % H) + dh;
+                const int iw = int(row % W) + dw;
+                T value = T(0);
+                if (r < m_rows && k_lane < k_cols && ih >= 0 && ih < int(H) &&
+                    iw >= 0 && iw < int(W)) {
+                    // KT <= 3 bounds negative frames to -2 and -1. KT=1 never binds past.
+                    const bool cached = KT > 1 && frame < 0;
+                    device const T* input = cached ? past : x;
+                    const uint source_frame = uint(cached ? frame + 2 : frame);
+                    value = input[((size_t(source_frame) * H + uint(ih)) * W + uint(iw)) * C + c];
+                }
+                a[r * ld + k_lane] = value;
+            }
         }
         if (n_rows == CONV_BN && k_cols == CONV_BK) {
             load_b.load_unsafe();
