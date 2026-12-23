@@ -5,20 +5,21 @@
 mod common;
 
 use common::{Device, Dtype, dispatch_threadgroups, read_slice, shared_bytes, shared_zeroed};
-use objc2_metal::MTLSize;
+use objc2_metal::{MTLComputePipelineState as _, MTLSize};
 use scratchy_target_metal::aot::baked_pipeline;
 use scratchy_target_metal::detect_device;
 use scratchy_target_metal::specialized_pipeline_cache::ConstantValue;
 
-const CASES: usize = 32; // Four shapes × four head dims × two dtypes.
+const CASES: usize = 34; // Four shapes × four head dims × two dtypes, plus two small-tile cases.
 const HEADS: usize = 2;
-const QUERY_TILE: usize = 32;
-const THREADS: usize = 128;
+const DEFAULT_QUERY_TILE: usize = 32;
+const SMALL_QUERY_TILE: usize = 16;
 const HEAD_DIMS: [u16; 4] = [64, 96, 128, 256];
 const DTYPES: [Dtype; 2] = [Dtype::Bf16, Dtype::F16];
 const FULL_KEY_TILES: [(usize, usize); 3] = [(64, 64), (4096, 512), (1950, 512)];
 const PARTIAL_KEY_TILE: (usize, usize) = (77, 333);
-const _: () = assert!(CASES == (FULL_KEY_TILES.len() + 1) * HEAD_DIMS.len() * DTYPES.len());
+const _: () =
+    assert!(CASES == (FULL_KEY_TILES.len() + 1) * HEAD_DIMS.len() * DTYPES.len() + DTYPES.len());
 
 #[derive(Clone, Copy, Debug)]
 struct Case {
@@ -26,6 +27,7 @@ struct Case {
     tk: usize,
     bd: u16,
     dtype: Dtype,
+    query_tile: usize,
 }
 
 struct Inputs {
@@ -143,16 +145,27 @@ impl Case {
                 uint(2, HEADS),
                 ConstantValue::uint(3, u32::from(self.bd)),
                 ConstantValue::float(4, 1.0 / f32::from(self.bd).sqrt()),
-                uint(5, QUERY_TILE),
-                uint(6, THREADS),
+                uint(5, self.query_tile),
             ],
         )
         .expect("contiguous attention pipeline");
+        // The dispatch width comes from the baked pipeline, never a host-side guess.
+        let threads = pipeline.maxTotalThreadsPerThreadgroup();
+        assert!(threads > 0);
+        println!(
+            "\nTHREADS attention_contiguous/{}/{}x{}/d{}/qt{} = {}",
+            self.dtype.tag(),
+            self.tq,
+            self.tk,
+            self.bd,
+            self.query_tile,
+            threads
+        );
         let mut input = self.inputs();
         let width = HEADS * usize::from(self.bd);
-        let groups = self.tq.div_ceil(QUERY_TILE);
+        let groups = self.tq.div_ceil(self.query_tile);
         let elements = self.tq * width;
-        let capacity = groups * QUERY_TILE * width;
+        let capacity = groups * self.query_tile * width;
         let q = shared_bytes(device, &self.dtype.bytes(&input.q));
         let k = shared_bytes(device, &self.dtype.bytes(&input.k));
         let dispatch = |values: &[f32]| {
@@ -168,7 +181,7 @@ impl Case {
                     depth: 1,
                 },
                 MTLSize {
-                    width: THREADS,
+                    width: threads,
                     height: 1,
                     depth: 1,
                 },
@@ -194,11 +207,12 @@ impl Case {
             self.partial_tile_tail_is_read(&mut input, &got, dispatch)?;
         }
         println!(
-            "\nGPU-PASS attention_contiguous/{}/{}x{}/d{}",
+            "\nGPU-PASS attention_contiguous/{}/{}x{}/d{}/qt{}",
             self.dtype.tag(),
             self.tq,
             self.tk,
-            self.bd
+            self.bd,
+            self.query_tile
         );
         Some(())
     }
@@ -221,23 +235,39 @@ impl Case {
     }
 }
 
-fn run_cases(shapes: &[(usize, usize)], check_tail: bool) {
+fn run_tiled(
+    shapes: &[(usize, usize)],
+    head_dims: &[u16],
+    dtypes: &[Dtype],
+    query_tile: usize,
+    check_tail: bool,
+) {
     let Some(dev) = detect_device() else {
         eprintln!("skipping: no Metal 4 GPU");
         return;
     };
     for &(tq, tk) in shapes {
-        for bd in HEAD_DIMS {
-            for dtype in DTYPES {
-                if (Case { tq, tk, bd, dtype })
-                    .run(&dev.device, check_tail)
-                    .is_none()
+        for &bd in head_dims {
+            for &dtype in dtypes {
+                if (Case {
+                    tq,
+                    tk,
+                    bd,
+                    dtype,
+                    query_tile,
+                })
+                .run(&dev.device, check_tail)
+                .is_none()
                 {
                     return;
                 }
             }
         }
     }
+}
+
+fn run_cases(shapes: &[(usize, usize)], check_tail: bool) {
+    run_tiled(shapes, &HEAD_DIMS, &DTYPES, DEFAULT_QUERY_TILE, check_tail);
 }
 
 #[test]
@@ -248,4 +278,15 @@ fn attention_contiguous_matches_reference() {
 #[test]
 fn k_rows_are_not_q_rows() {
     run_cases(&[PARTIAL_KEY_TILE], true);
+}
+
+#[test]
+fn small_query_tile_matches_reference() {
+    run_tiled(
+        &[FULL_KEY_TILES[0]],
+        &[64u16],
+        &DTYPES,
+        SMALL_QUERY_TILE,
+        false,
+    );
 }

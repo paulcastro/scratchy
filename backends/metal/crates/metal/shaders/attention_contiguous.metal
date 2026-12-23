@@ -50,14 +50,19 @@ SCRATCHY_CONSTANT(uint, HEADS, 2);
 SCRATCHY_CONSTANT(uint, HEAD_DIM, 3);
 SCRATCHY_CONSTANT(float, SCALE, 4);
 SCRATCHY_CONSTANT(uint, QUERY_TILE, 5);
-SCRATCHY_CONSTANT(uint, THREADS, 6);
+using Frag = MMATile<float, 1, 1>::MMAFrag_t;
+constant constexpr short FRAG = Frag::kFragRows;
+constant constexpr short SIMD_LANES = Frag::kFragRows * Frag::kFragCols / Frag::kElemsPerFrag;
+// One SIMD group per FRAG query rows.
+constant constexpr uint THREADS = QUERY_TILE / FRAG * SIMD_LANES;
+static_assert(QUERY_TILE % FRAG == 0, "QUERY_TILE must be a whole number of FRAG rows");
 
 // #1770 declaration (SCRATCHY_DECLARE, feat/generated-forward; a comment on main, whose baked.h has none):
 // SCRATCHY_DECLARE(AttentionContiguous,
 //     symbol(attention_contiguous_{act}),
 //     claims(attention(q, k, v) -> out),
 //     bind(TQ = query_rows, TK = key_rows, HEADS = heads, HEAD_DIM = head_dim, SCALE = scale,
-//          QUERY_TILE = query_tile, THREADS = threads),
+//          QUERY_TILE = query_tile),
 //     grid(div_ceil(TQ, QUERY_TILE), HEADS, 1),
 //     threads(THREADS, 1, 1))
 template <typename T, short BD, short BK>
@@ -71,11 +76,6 @@ void attention_contiguous_impl(
     ushort group [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
   static_assert(TK > 0 && HEADS > 0, "attention needs a key and a head");
-  using Frag = typename MMATile<float, 1, 1>::MMAFrag_t;
-  constexpr short FRAG = Frag::kFragRows;
-  constexpr short SIMD_LANES = Frag::kFragRows * Frag::kFragCols / Frag::kElemsPerFrag;
-  static_assert(THREADS == QUERY_TILE / FRAG * SIMD_LANES && QUERY_TILE % FRAG == 0,
-                "one simdgroup per FRAG query rows");
   constexpr short D_FRAGS = BD / FRAG;
   constexpr short K_FRAGS = BK / FRAG;
   constexpr short PAD = 16 / sizeof(T);
