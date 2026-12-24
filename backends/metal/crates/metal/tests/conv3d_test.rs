@@ -3,20 +3,39 @@
 //! Run with `--test-threads=1 --nocapture` to count actual GPU comparisons.
 
 mod common;
+#[path = "conv3d/support.rs"]
+mod winograd_support;
 
 use common::{
     Buffer, Device, Dtype, dispatch_threadgroups, read_slice, shared_bytes, shared_slice,
     shared_zeroed,
 };
 use objc2_metal::MTLSize;
+use scratchy_target_metal as backend;
 use scratchy_target_metal::aot::baked_pipeline;
 use scratchy_target_metal::detect_device;
 use scratchy_target_metal::interpreter::metal::pipelines::Conv3dBody;
 use scratchy_target_metal::specialized_pipeline_cache::ConstantValue;
+use winograd_support::{ALPHA, Bindings, Dims, OUT, Oracle, PastStore, WinogradPipelines};
 
 // 13 shapes at two dtypes per body, two more per steel tile and dtype,
 // plus one stale-history control per steel tile.
-const CASES: usize = 88;
+const BASE_CASES: usize = 88;
+const WINOGRAD_BODIES: [Conv3dBody; 2] = [Conv3dBody::Winograd64, Conv3dBody::Winograd32];
+const WINOGRAD_DTYPES: [Dtype; 2] = [Dtype::Bf16, Dtype::F16];
+const WINOGRAD_TAPS: [usize; 2] = [3, 1];
+const WINOGRAD_FRAMES: [usize; 2] = [1, 4];
+const WINOGRAD_SHAPES: [[usize; 4]; 3] = [[13, 17, 32, 224], [12, 18, 64, 192], [7, 8, 96, 160]];
+const GATE_PASSING: Dims = Dims([2, 32, 64, 32, 224, 3, 3, 3]);
+const WITNESS_TAPS: [usize; 3] = [0, 1, 2];
+const WITNESS_TILE_CORNERS: [[usize; 2]; 2] = [[OUT, OUT], [2 * OUT, 2 * OUT]];
+const WINOGRAD_HEALTHY: usize = WINOGRAD_BODIES.len()
+    * WINOGRAD_DTYPES.len()
+    * (WINOGRAD_SHAPES.len() * WINOGRAD_TAPS.len() * WINOGRAD_FRAMES.len() + 1);
+const WINOGRAD_WITNESSES: usize =
+    WINOGRAD_BODIES.len() * (WITNESS_TAPS.len() * ALPHA * WITNESS_TILE_CORNERS.len() + 2);
+const CASES: usize = BASE_CASES + WINOGRAD_HEALTHY + WINOGRAD_WITNESSES;
+const _: () = assert!(CASES == 240);
 const STEEL_BODIES: [Conv3dBody; 2] = [Conv3dBody::Steel64, Conv3dBody::Steel32];
 const DIRECT_THREADS: usize = 256;
 const STORE_THREADS: usize = 256;
@@ -351,7 +370,7 @@ fn conv3d_guard_row_untouched() {
             passed += count;
         }
     }
-    assert_eq!(passed + STEEL_BODIES.len(), CASES);
+    assert_eq!(passed + STEEL_BODIES.len(), BASE_CASES);
 }
 
 #[test]
@@ -370,5 +389,294 @@ fn conv3d_stale_past_differs() {
         if run_case(&dev.device, case, true).is_none() {
             return;
         }
+    }
+}
+
+struct Operands {
+    x: Vec<f32>,
+    past: Vec<f32>,
+    weights: Vec<f32>,
+}
+
+impl Operands {
+    fn zeros(dims: Dims) -> Self {
+        let [f, h, w, c, n, kt, kh, kw] = dims.0;
+        Self {
+            x: vec![0.0; f * h * w * c],
+            past: vec![0.0; if kt > 1 { 2 * h * w * c } else { 0 }],
+            weights: vec![0.0; n * kt * kh * kw * c],
+        }
+    }
+
+    fn seeded(dims: Dims, dtype: Dtype) -> Self {
+        fn fill(values: &mut [f32], dtype: Dtype, mut seed: u32, scale: f32) {
+            for v in values {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *v = dtype.round(((seed >> 8) as f32 / 8_388_608.0 - 1.0) * scale);
+            }
+        }
+        let mut operands = Self::zeros(dims);
+        let [_, _, _, c, _, kt, kh, kw] = dims.0;
+        fill(&mut operands.x, dtype, 812, 1.0);
+        fill(&mut operands.past, dtype, 1_597, 1.0);
+        fill(
+            &mut operands.weights,
+            dtype,
+            301,
+            ((kt * kh * kw * c) as f32).sqrt().recip(),
+        );
+        operands
+    }
+}
+
+struct WinogradCase {
+    name: String,
+    dims: Dims,
+    dtype: Dtype,
+    body: Conv3dBody,
+}
+
+fn run_winograd_case(
+    device: &Device,
+    case: WinogradCase,
+    operands: Operands,
+    witnesses: &[(usize, f64, f64)],
+) {
+    let WinogradCase {
+        name,
+        dims,
+        dtype,
+        body,
+    } = case;
+    let [f, h, w, c, n, kt, ..] = dims.0;
+    let frame = h * w * c;
+    let output_elements = f * h * w * n;
+    let x = shared_bytes(device, &dtype.bytes(&operands.x));
+    let weights = shared_bytes(device, &dtype.bytes(&operands.weights));
+    let past = (kt > 1).then(|| shared_bytes(device, &dtype.bytes(&operands.past)));
+    let out = shared_slice(device, &vec![u16::MAX; output_elements + n]);
+    const GUARD: usize = ALPHA * ALPHA;
+    const SENTINEL: u32 = 0x7fc0_dead;
+    let lengths = dims.scratch();
+    let scratch = lengths.map(|len| {
+        let mut storage = vec![0u32; len + GUARD];
+        storage[len..].fill(SENTINEL);
+        shared_slice(device, &storage)
+    });
+    let pipelines = WinogradPipelines::bake(device, dims, dtype, body);
+    let mut stages = Vec::from(pipelines.dispatches(Bindings {
+        out: &out,
+        x: &x,
+        w: &weights,
+        past: past.as_ref(),
+        scratch: &scratch,
+    }));
+    let store = past.as_ref().map(|_| PastStore::bake(device, dims, dtype));
+    if let (Some(store), Some(past)) = (&store, &past) {
+        stages.push(store.dispatch(past, &x));
+    }
+    winograd_support::submit(device, &name, &stages);
+
+    assert_eq!(
+        read_slice::<u16>(&out, output_elements + n)[output_elements..],
+        vec![u16::MAX; n],
+        "{name}: output guard row",
+    );
+    for (i, (buffer, len)) in scratch.iter().zip(lengths).enumerate() {
+        assert_eq!(
+            read_slice::<u32>(buffer, len + GUARD)[len..],
+            [SENTINEL; GUARD],
+            "{name}: scratch buffer {i} guard",
+        );
+    }
+    let history = &operands.past[operands.past.len() - (kt - 1) * frame..];
+    let clip = [history, &operands.x].concat();
+    if let Some(past) = &past {
+        let last_two = &clip[clip.len() - 2 * frame..];
+        assert_eq!(
+            read_slice::<u8>(past, 2 * frame * dtype.size_bytes()),
+            dtype.bytes(last_two),
+            "{name}: cache"
+        );
+    }
+    let oracle = Oracle::new(dims, &clip, &operands.weights);
+    let rate = winograd_support::assert_winograd_matches(
+        &oracle,
+        &name,
+        dtype,
+        &dtype.decode(&out, output_elements),
+        (0..output_elements).collect(),
+        witnesses,
+    );
+    println!("GPU-PASS {name} mismatch-rate={:.4}%", 100.0 * rate);
+}
+
+#[test]
+fn conv3d_winograd_healthy() {
+    let Some(dev) = detect_device() else {
+        eprintln!("skipping: no Metal 4 GPU");
+        return;
+    };
+    let shapes = WINOGRAD_SHAPES
+        .into_iter()
+        .flat_map(|[h, w, c, n]| {
+            WINOGRAD_FRAMES.into_iter().flat_map(move |f| {
+                WINOGRAD_TAPS
+                    .into_iter()
+                    .map(move |kt| Dims([f, h, w, c, n, kt, 3, 3]))
+            })
+        })
+        .chain([GATE_PASSING]);
+    let mut passed = 0;
+    for dims in shapes {
+        let [f, h, w, c, n, kt, ..] = dims.0;
+        for dtype in WINOGRAD_DTYPES {
+            for body in WINOGRAD_BODIES {
+                let name = format!(
+                    "conv3d_winograd/{}/f{f}-{h}x{w}-{c}to{n}/{kt}x3x3/{body:?}",
+                    dtype.tag()
+                );
+                run_winograd_case(
+                    &dev.device,
+                    WinogradCase {
+                        name,
+                        dims,
+                        dtype,
+                        body,
+                    },
+                    Operands::seeded(dims, dtype),
+                    &[],
+                );
+                passed += 1;
+            }
+        }
+    }
+    assert_eq!(passed, WINOGRAD_HEALTHY);
+}
+
+fn witness_dims(kt: usize) -> Dims {
+    let [h, w, c, n] = WINOGRAD_SHAPES[0];
+    Dims([1, h, w, c, n, kt, 3, 3])
+}
+
+#[test]
+fn conv3d_winograd_witness_diagonal() {
+    let Some(dev) = detect_device() else {
+        eprintln!("skipping: no Metal 4 GPU");
+        return;
+    };
+    let dims = witness_dims(3);
+    let [_, h, w, c, n, _, kh, kw] = dims.0;
+    for body in WINOGRAD_BODIES {
+        for t in WITNESS_TAPS {
+            for r in 0..ALPHA {
+                for (tile, [y0, x0]) in WITNESS_TILE_CORNERS.into_iter().enumerate() {
+                    let y = (y0 + r - 1).min(h - 1);
+                    let x = (x0 + r - 1).min(w - 1);
+                    let pixel = y * w + x;
+                    let mut operands = Operands::zeros(dims);
+                    if t < 2 {
+                        operands.past[(t * h * w + pixel) * c] = 1.0;
+                    } else {
+                        operands.x[pixel * c] = 1.0;
+                    }
+                    operands.weights[((t * kh + 1) * kw + 1) * c] = 1.0;
+                    let name =
+                        format!("conv3d_winograd_witness_diagonal_{body:?}/t{t}-r{r}-tile{tile}");
+                    run_winograd_case(
+                        &dev.device,
+                        WinogradCase {
+                            name,
+                            dims,
+                            dtype: Dtype::Bf16,
+                            body,
+                        },
+                        operands,
+                        &[(pixel * n, 1.0, 0.1)],
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn conv3d_winograd_witness_two_slots() {
+    let Some(dev) = detect_device() else {
+        eprintln!("skipping: no Metal 4 GPU");
+        return;
+    };
+    let dims = witness_dims(2);
+    let [_, h, w, c, n, _, _, kw] = dims.0;
+    let pixel = 7 * w + 8;
+    for body in WINOGRAD_BODIES {
+        let mut operands = Operands::zeros(dims);
+        operands.past[pixel * c] = 3.0;
+        operands.past[(h * w + pixel) * c] = 1.0;
+        operands.weights[(kw + 1) * c] = 1.0;
+        let name = format!("conv3d_winograd_witness_two_slots_{body:?}");
+        run_winograd_case(
+            &dev.device,
+            WinogradCase {
+                name,
+                dims,
+                dtype: Dtype::Bf16,
+                body,
+            },
+            operands,
+            &[(pixel * n, 1.0, 0.2)],
+        );
+    }
+}
+
+#[test]
+fn conv3d_winograd_witness_offcentre() {
+    let Some(dev) = detect_device() else {
+        eprintln!("skipping: no Metal 4 GPU");
+        return;
+    };
+    let dims = witness_dims(1);
+    let [_, _, w, c, n, ..] = dims.0;
+    let pixel = 8 * w + 9;
+    for body in WINOGRAD_BODIES {
+        let mut operands = Operands::zeros(dims);
+        operands.x[pixel * c] = 1.0;
+        operands.weights[c] = 1.0; // kh=0, kw=1
+        let name = format!("conv3d_winograd_witness_offcentre_{body:?}");
+        run_winograd_case(
+            &dev.device,
+            WinogradCase {
+                name,
+                dims,
+                dtype: Dtype::Bf16,
+                body,
+            },
+            operands,
+            &[((pixel + w) * n, 1.0, 0.1), ((pixel + 1) * n, 0.0, 0.1)],
+        );
+    }
+}
+
+#[test]
+fn conv3d_winograd_symbols_bake() {
+    let Some(dev) = detect_device() else {
+        eprintln!("skipping: no Metal 4 GPU");
+        return;
+    };
+    let symbols = [
+        ("conv3d_winograd_weight_bf16", None),
+        ("conv3d_winograd_weight_f16", None),
+        ("conv3d_winograd_input_bf16", None),
+        ("conv3d_winograd_input_f16", None),
+        ("conv3d_winograd_output_bf16", None),
+        ("conv3d_winograd_output_f16", None),
+        ("conv3d_winograd_gemm", Conv3dBody::Winograd64.tile()),
+    ];
+    for (symbol, tile) in symbols {
+        assert!(
+            baked_pipeline(&dev.device, "conv3d", symbol, GATE_PASSING.constants(tile)).is_ok(),
+            "{symbol}"
+        );
+        println!("BAKE-PASS conv3d_winograd_symbol {symbol}");
     }
 }

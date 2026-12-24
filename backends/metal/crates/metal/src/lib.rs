@@ -366,6 +366,7 @@ pub mod tape;
 /// Apple Silicon target profiles and cost models.
 pub mod targets;
 pub mod vocab_suffix;
+pub mod winograd;
 
 // The bake: AoT metallib compiles.
 pub mod aot;

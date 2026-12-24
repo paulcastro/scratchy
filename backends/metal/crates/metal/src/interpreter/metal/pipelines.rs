@@ -143,6 +143,8 @@ pub enum Conv3dBody {
     Direct,
     Steel64,
     Steel32,
+    Winograd64,
+    Winograd32,
 }
 
 /// The steel bodies' baked tile slots (BM, BN, BK, WM, WN).
@@ -154,18 +156,93 @@ impl Conv3dBody {
     pub const fn tile(self) -> Option<[i32; 5]> {
         match self {
             Self::Direct => None,
-            Self::Steel64 => Some(STEEL64_TILE),
-            Self::Steel32 => Some(STEEL32_TILE),
+            Self::Steel64 | Self::Winograd64 => Some(STEEL64_TILE),
+            Self::Steel32 | Self::Winograd32 => Some(STEEL32_TILE),
         }
+    }
+
+    /// Whether the tile serves a staged Winograd GEMM rather than a spatial convolution.
+    pub const fn is_winograd(self) -> bool {
+        matches!(self, Self::Winograd64 | Self::Winograd32)
     }
 }
 
-/// The body a conv whose `[F·H·W, N]` output is `n` columns wide runs: direct when `n` is below
-/// the narrowest steel tile's BN (most of every output tile would be masked off), otherwise the
-/// 64 tile.
-pub fn conv3d_body(n: ActivationWidth) -> Conv3dBody {
-    if n.get() < STEEL32_TILE[1].unsigned_abs() {
+/// Causal Conv3D's batch of output frames, pixel geometry, channels and temporal/spatial taps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Conv3dShape {
+    frames: u32,
+    h: u32,
+    w: u32,
+    channels: u32,
+    width: ActivationWidth,
+    taps: [u32; 3],
+}
+
+impl Conv3dShape {
+    /// Construct a shape for selection tests and the timing probe. Test-only until lowering
+    /// supplies a production caller.
+    #[cfg(test)]
+    pub(crate) const fn of_conv(
+        frames: u32,
+        h: u32,
+        w: u32,
+        channels: u32,
+        width: ActivationWidth,
+        taps: [u32; 3],
+    ) -> Self {
+        Self {
+            frames,
+            h,
+            w,
+            channels,
+            width,
+            taps,
+        }
+    }
+
+    pub(crate) const fn frames(self) -> u32 {
+        self.frames
+    }
+
+    pub(crate) const fn output_pixels(self) -> u64 {
+        (self.frames() as u64 * self.h as u64).saturating_mul(self.w as u64)
+    }
+
+    pub(crate) const fn channels(self) -> u32 {
+        self.channels
+    }
+
+    /// The output-channel width.
+    pub const fn width(self) -> ActivationWidth {
+        self.width
+    }
+
+    pub(crate) const fn taps(self) -> [u32; 3] {
+        self.taps
+    }
+}
+
+/// MLX 0.32.4 conv.cpp:1446-1455 hand-tuned threshold, adopted as stated (P7.f); not derived here.
+const WINOGRAD_CHANNEL_ALIGN: u32 = 32;
+/// MLX 0.32.4 conv.cpp:1446-1455 hand-tuned threshold, adopted as stated (P7.f); not derived here.
+const WINOGRAD_MIN_CHANNEL_SUM: u32 = 256;
+/// MLX 0.32.4 conv.cpp:1446-1455 hand-tuned threshold, adopted as stated (P7.f); not derived here.
+const WINOGRAD_MIN_PIXELS: u64 = 4096;
+
+/// Direct below the narrowest steel tile's width, Winograd for qualifying 3×3 convolutions,
+/// and otherwise Steel64. The Winograd GEMM uses the same 64 tile as the steel default.
+pub fn conv3d_body(shape: Conv3dShape) -> Conv3dBody {
+    let n = shape.width().get();
+    let c = shape.channels();
+    if n < STEEL32_TILE[1].unsigned_abs() {
         Conv3dBody::Direct
+    } else if matches!(shape.taps(), [_, 3, 3])
+        && c.is_multiple_of(WINOGRAD_CHANNEL_ALIGN)
+        && n.is_multiple_of(WINOGRAD_CHANNEL_ALIGN)
+        && c.saturating_add(n) >= WINOGRAD_MIN_CHANNEL_SUM
+        && shape.output_pixels() >= WINOGRAD_MIN_PIXELS
+    {
+        Conv3dBody::Winograd64
     } else {
         Conv3dBody::Steel64
     }
@@ -380,10 +457,67 @@ mod tests {
     fn conv3d_body_picks_direct_below_the_narrowest_tile() {
         // N = 3 is below the narrowest tile's BN; the boundary is that BN itself.
         let bn = Conv3dBody::Steel32.tile().expect("a steel tile")[1].unsigned_abs();
-        let body = |n| conv3d_body(ActivationWidth::of_cols(n));
+        let body = |n| {
+            conv3d_body(Conv3dShape::of_conv(
+                1,
+                3,
+                5,
+                3,
+                ActivationWidth::of_cols(n),
+                [3, 3, 3],
+            ))
+        };
         assert_eq!(body(3), Conv3dBody::Direct);
         assert_eq!(body(bn - 1), Conv3dBody::Direct);
         assert_eq!(body(bn), Conv3dBody::Steel64);
+    }
+
+    #[test]
+    fn conv3d_body_requires_spatial_taps_and_aligned_channels() {
+        let body = |c, n, taps| {
+            conv3d_body(Conv3dShape::of_conv(
+                2,
+                32,
+                64,
+                c,
+                ActivationWidth::of_cols(n),
+                taps,
+            ))
+        };
+        assert_eq!(body(32, 224, [3, 3, 3]), Conv3dBody::Winograd64);
+        assert_eq!(body(32, 223, [3, 3, 3]), Conv3dBody::Steel64);
+        assert_eq!(body(33, 224, [3, 3, 3]), Conv3dBody::Steel64);
+        assert_eq!(body(32, 225, [3, 3, 3]), Conv3dBody::Steel64);
+        assert_eq!(body(32, 192, [3, 3, 3]), Conv3dBody::Steel64);
+        assert_eq!(body(32, 224, [3, 1, 3]), Conv3dBody::Steel64);
+        assert_eq!(body(32, 224, [3, 3, 1]), Conv3dBody::Steel64);
+    }
+
+    #[test]
+    fn conv3d_body_counts_all_output_frames() {
+        let body = |frames| {
+            conv3d_body(Conv3dShape::of_conv(
+                frames,
+                32,
+                32,
+                32,
+                ActivationWidth::of_cols(224),
+                [3, 3, 3],
+            ))
+        };
+        assert_eq!(body(4), Conv3dBody::Winograd64);
+        assert_eq!(body(1), Conv3dBody::Steel64);
+        assert_eq!(
+            conv3d_body(Conv3dShape::of_conv(
+                1,
+                1,
+                4095,
+                32,
+                ActivationWidth::of_cols(224),
+                [3, 3, 3],
+            )),
+            Conv3dBody::Steel64,
+        );
     }
 
     /// The NAX body's pipeline names the NAX library's kernel at its own constant slots: K, N, M

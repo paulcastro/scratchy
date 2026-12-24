@@ -32,6 +32,7 @@
 //! below.
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -45,6 +46,40 @@ mod kv_int8_codec;
 /// [`write_kv_int8_codec_h`] writes into the kernels' source.
 #[path = "src/kv_int8_heads.rs"]
 mod kv_int8_heads;
+
+#[path = "src/winograd.rs"]
+mod winograd;
+
+fn write_winograd_h(out_dir: &Path) {
+    fn matrix<const R: usize, const C: usize>(s: &mut String, name: &str, a: &[[f64; C]; R]) {
+        writeln!(s, "constant constexpr float {name}[{R}][{C}] = {{")
+            .expect("write Winograd matrix declaration");
+        for row in a {
+            s.push_str("    {");
+            for &value in row {
+                write!(s, "{:?}f, ", value as f32).expect("write Winograd coefficient");
+            }
+            s.push_str("},\n");
+        }
+        s.push_str("};\n");
+    }
+
+    use winograd::{AT, BT, G};
+    // No include guard: each specialization gets these constants in its own namespace.
+    let mut s = format!(
+        "// Generated from src/winograd.rs (MLX MIT); do not edit.\n\
+         constant constexpr uint WINOGRAD_OUT = {}u;\n\
+         constant constexpr uint WINOGRAD_ALPHA = {}u;\n\
+         constant constexpr uint WINOGRAD_FILTER = {}u;\n",
+        AT.len(),
+        BT.len(),
+        G[0].len(),
+    );
+    matrix(&mut s, "WINOGRAD_BT", &BT);
+    matrix(&mut s, "WINOGRAD_G", &G);
+    matrix(&mut s, "WINOGRAD_AT", &AT);
+    std::fs::write(out_dir.join("winograd_transforms.h"), s).expect("write winograd_transforms.h");
+}
 
 /// The int8 KV codec's numbers as the kernels read them (`kv_int8_codec.h`, included by
 /// `kv_int8.h`): the sign hash's seed, rounds and last shift, and the code range.
@@ -288,6 +323,7 @@ fn main() {
     write_steel_paged_kernels_rs(&out_dir);
     write_qmm_n_instantiations(&out_dir);
     write_kv_int8_codec_h(&out_dir);
+    write_winograd_h(&out_dir);
 
     let shader_dir = manifest_dir.join("shaders");
 

@@ -305,3 +305,244 @@ template <typename T>
 
 SCRATCHY_KERNEL(conv3d_store_past_bf16, conv3d_store_past_impl<bfloat>)
 SCRATCHY_KERNEL(conv3d_store_past_f16, conv3d_store_past_impl<half>)
+
+// F(6x6,3x3), with MLX v0.32.4 conv.metal's coefficients from src/winograd.rs.
+// Fresh separable transforms: baked shapes, masked causal input, and fp32 U/V/M.
+#if SCRATCHY_COMPILES(conv3d_winograd_weight_bf16) || SCRATCHY_COMPILES(conv3d_winograd_weight_f16) || \
+    SCRATCHY_COMPILES(conv3d_winograd_input_bf16) || SCRATCHY_COMPILES(conv3d_winograd_input_f16) || \
+    SCRATCHY_COMPILES(conv3d_winograd_output_bf16) || SCRATCHY_COMPILES(conv3d_winograd_output_f16)
+#include "winograd_transforms.h"
+SCRATCHY_CONSTANT(uint, N, 4);
+SCRATCHY_CONSTANT(uint, KH, 6);
+SCRATCHY_CONSTANT(uint, KW, 7);
+static_assert(KH == WINOGRAD_FILTER && KW == WINOGRAD_FILTER, "Winograd needs 3x3 spatial taps");
+
+constant constexpr uint TH = (H + WINOGRAD_OUT - 1) / WINOGRAD_OUT;
+constant constexpr uint TW = (W + WINOGRAD_OUT - 1) / WINOGRAD_OUT;
+constant constexpr uint TILES = TH * TW;
+constant constexpr uint SOURCES = F + KT - 1;
+
+template <uint I, uint O>
+inline void winograd_transform(
+    constant const float (&a)[O][I],
+    thread const float (&data)[I][I],
+    thread float (&result)[O][O])
+{
+    float tmp[O][I];
+    STEEL_PRAGMA_UNROLL
+    for (uint y = 0; y < O; ++y) {
+        STEEL_PRAGMA_UNROLL
+        for (uint x = 0; x < I; ++x) {
+            float sum = {};
+            STEEL_PRAGMA_UNROLL
+            for (uint k = 0; k < I; ++k) {
+                sum = fma(a[y][k], data[k][x], sum);
+            }
+            tmp[y][x] = sum;
+        }
+    }
+    STEEL_PRAGMA_UNROLL
+    for (uint y = 0; y < O; ++y) {
+        STEEL_PRAGMA_UNROLL
+        for (uint x = 0; x < O; ++x) {
+            float sum = {};
+            STEEL_PRAGMA_UNROLL
+            for (uint k = 0; k < I; ++k) {
+                sum = fma(tmp[y][k], a[x][k], sum);
+            }
+            result[y][x] = sum;
+        }
+    }
+}
+
+// One filter/tap/channel per thread, written coefficient-major as U[a][n][t*C+c].
+template <typename T>
+[[kernel]] void conv3d_winograd_weight_impl(
+    device float* u      [[buffer(0)]],
+    device const T* w    [[buffer(1)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= N * KT * C) {
+        return;
+    }
+    const uint nt = gid / C;
+    const uint c = gid % C;
+    float filter[KH][KW];
+    STEEL_PRAGMA_UNROLL
+    for (uint kh = 0; kh < KH; ++kh) {
+        STEEL_PRAGMA_UNROLL
+        for (uint kw = 0; kw < KW; ++kw) {
+            filter[kh][kw] = float(w[((size_t(nt) * KH + kh) * KW + kw) * C + c]);
+        }
+    }
+    float transformed[WINOGRAD_ALPHA][WINOGRAD_ALPHA];
+    winograd_transform(WINOGRAD_G, filter, transformed);
+    STEEL_PRAGMA_UNROLL
+    for (uint y = 0; y < WINOGRAD_ALPHA; ++y) {
+        STEEL_PRAGMA_UNROLL
+        for (uint x = 0; x < WINOGRAD_ALPHA; ++x) {
+            u[(size_t(y * WINOGRAD_ALPHA + x) * N * KT * C) + gid] = transformed[y][x];
+        }
+    }
+}
+
+// One (spatial tile, logical source frame, channel) per thread: V[a][tile][s][c].
+template <typename T>
+[[kernel]] void conv3d_winograd_input_impl(
+    device float* v      [[buffer(0)]],
+    device const T* x    [[buffer(1)]],
+    device const T* past [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= TILES * SOURCES * C) {
+        return;
+    }
+    const uint c = gid % C;
+    const uint s = gid / C % SOURCES;
+    const uint tile = gid / C / SOURCES;
+    const int source = int(s) - int(KT - 1);
+    device const T* input = x;
+    uint frame = uint(source);
+    if constexpr (KT > 1) {
+        if (source < 0) {
+            input = past;
+            frame = uint(source + 2);
+        }
+    }
+    input += size_t(frame) * H * W * C;
+    const int h0 = int(tile / TW * WINOGRAD_OUT) - int(KH / 2);
+    const int w0 = int(tile % TW * WINOGRAD_OUT) - int(KW / 2);
+    float data[WINOGRAD_ALPHA][WINOGRAD_ALPHA];
+    STEEL_PRAGMA_UNROLL
+    for (uint y = 0; y < WINOGRAD_ALPHA; ++y) {
+        STEEL_PRAGMA_UNROLL
+        for (uint col = 0; col < WINOGRAD_ALPHA; ++col) {
+            const uint h = uint(h0 + int(y));
+            const uint w = uint(w0 + int(col));
+            data[y][col] = h < H && w < W ? float(input[(size_t(h) * W + w) * C + c]) : float();
+        }
+    }
+    float transformed[WINOGRAD_ALPHA][WINOGRAD_ALPHA];
+    winograd_transform(WINOGRAD_BT, data, transformed);
+    STEEL_PRAGMA_UNROLL
+    for (uint y = 0; y < WINOGRAD_ALPHA; ++y) {
+        STEEL_PRAGMA_UNROLL
+        for (uint col = 0; col < WINOGRAD_ALPHA; ++col) {
+            v[(size_t(y * WINOGRAD_ALPHA + col) * TILES * SOURCES * C) + gid] = transformed[y][col];
+        }
+    }
+}
+
+template <typename T>
+[[kernel]] void conv3d_winograd_output_impl(
+    device T* out         [[buffer(0)]],
+    device const float* m [[buffer(1)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= F * TILES * N) {
+        return;
+    }
+    const uint n = gid % N;
+    const uint tile = gid / N % TILES;
+    const uint f = gid / N / TILES;
+    float data[WINOGRAD_ALPHA][WINOGRAD_ALPHA];
+    STEEL_PRAGMA_UNROLL
+    for (uint y = 0; y < WINOGRAD_ALPHA; ++y) {
+        STEEL_PRAGMA_UNROLL
+        for (uint x = 0; x < WINOGRAD_ALPHA; ++x) {
+            data[y][x] = m[(size_t(y * WINOGRAD_ALPHA + x) * F * TILES * N) + gid];
+        }
+    }
+    float transformed[WINOGRAD_OUT][WINOGRAD_OUT];
+    winograd_transform(WINOGRAD_AT, data, transformed);
+    STEEL_PRAGMA_UNROLL
+    for (uint y = 0; y < WINOGRAD_OUT; ++y) {
+        STEEL_PRAGMA_UNROLL
+        for (uint x = 0; x < WINOGRAD_OUT; ++x) {
+            const uint h = tile / TW * WINOGRAD_OUT + y;
+            const uint w = tile % TW * WINOGRAD_OUT + x;
+            if (h < H && w < W) {
+                out[((size_t(f) * H + h) * W + w) * N + n] = T(transformed[y][x]);
+            }
+        }
+    }
+}
+
+SCRATCHY_KERNEL(conv3d_winograd_weight_bf16, conv3d_winograd_weight_impl<bfloat>)
+SCRATCHY_KERNEL(conv3d_winograd_weight_f16, conv3d_winograd_weight_impl<half>)
+SCRATCHY_KERNEL(conv3d_winograd_input_bf16, conv3d_winograd_input_impl<bfloat>)
+SCRATCHY_KERNEL(conv3d_winograd_input_f16, conv3d_winograd_input_impl<half>)
+SCRATCHY_KERNEL(conv3d_winograd_output_bf16, conv3d_winograd_output_impl<bfloat>)
+SCRATCHY_KERNEL(conv3d_winograd_output_f16, conv3d_winograd_output_impl<half>)
+#endif
+
+#if SCRATCHY_COMPILES(conv3d_winograd_gemm)
+#include "winograd_transforms.h"
+SCRATCHY_CONSTANT(uint, N, 4);
+SCRATCHY_CONSTANT(uint, KH, 6);
+SCRATCHY_CONSTANT(uint, KW, 7);
+SCRATCHY_CONSTANT(int, CONV_BM, 8);
+SCRATCHY_CONSTANT(int, CONV_BN, 9);
+SCRATCHY_CONSTANT(int, CONV_BK, 10);
+SCRATCHY_CONSTANT(int, CONV_WM, 11);
+SCRATCHY_CONSTANT(int, CONV_WN, 12);
+static_assert(KH == WINOGRAD_FILTER && KW == WINOGRAD_FILTER, "Winograd needs 3x3 spatial taps");
+
+using WinogradFrag = mlx::steel::MMATile<float, 1, 1>::MMAFrag_t;
+constant constexpr int WINOGRAD_LANES =
+    WinogradFrag::kFragRows * WinogradFrag::kFragCols / WinogradFrag::kElemsPerFrag;
+constant constexpr int WINOGRAD_THREADS = CONV_WM * CONV_WN * WINOGRAD_LANES;
+
+// M[a][f][tile][n] = V[a][tile][f .. f+KT][c] × U[a][n][t*C+c]ᵀ.
+// The A row stride includes every source frame, but the reduction only spans KT.
+[[kernel, max_total_threads_per_threadgroup(WINOGRAD_THREADS)]]
+void conv3d_winograd_gemm(
+    device float* m       [[buffer(0)]],
+    device const float* v [[buffer(1)]],
+    device const float* u [[buffer(2)]],
+    uint3 block [[threadgroup_position_in_grid]],
+    ushort group [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    constexpr uint tiles = ((H + WINOGRAD_OUT - 1) / WINOGRAD_OUT) *
+                           ((W + WINOGRAD_OUT - 1) / WINOGRAD_OUT);
+    constexpr uint lda = (F + KT - 1) * C;
+    constexpr uint k = KT * C;
+    constexpr short ld = CONV_BK + sizeof(float4) / sizeof(float);
+    using LoaderA = mlx::steel::BlockLoader<float, CONV_BM, CONV_BK, ld, 1, WINOGRAD_THREADS>;
+    using LoaderB = mlx::steel::BlockLoader<float, CONV_BN, CONV_BK, ld, 1, WINOGRAD_THREADS>;
+    using MMA = mlx::steel::BlockMMA<
+        float, float, CONV_BM, CONV_BN, CONV_BK, CONV_WM, CONV_WN, false, true, ld, ld>;
+    threadgroup float a[CONV_BM * ld];
+    threadgroup float b[CONV_BN * ld];
+
+    const uint m0 = block.x * CONV_BM;
+    const uint n0 = block.y * CONV_BN;
+    const uint coord = block.z / F;
+    const uint f = block.z % F;
+    const short m_rows = short(min(uint(CONV_BM), tiles - m0));
+    const short n_rows = short(min(uint(CONV_BN), N - n0));
+    LoaderA load_a(v + (size_t(coord) * tiles + m0) * lda + f * C, lda, a, group, lane);
+    LoaderB load_b(u + (size_t(coord) * N + n0) * k, k, b, group, lane);
+    MMA mma(group, lane);
+    for (uint k0 = 0; k0 < k; k0 += CONV_BK) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const short cols = short(min(uint(CONV_BK), k - k0));
+        if (m_rows == CONV_BM && cols == CONV_BK) {
+            load_a.load_unsafe();
+        } else {
+            load_a.load_safe(short2(cols, m_rows));
+        }
+        if (n_rows == CONV_BN && cols == CONV_BK) {
+            load_b.load_unsafe();
+        } else {
+            load_b.load_safe(short2(cols, n_rows));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        mma.mma(a, b);
+        load_a.next();
+        load_b.next();
+    }
+    mma.store_result_safe(m + (size_t(block.z) * tiles + m0) * N + n0, N, short2(n_rows, m_rows));
+}
+#endif
