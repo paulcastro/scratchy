@@ -672,6 +672,7 @@ fn conv3d_winograd_symbols_bake() {
         ("conv3d_winograd_output_f16", None),
         ("conv3d_winograd_gemm", Conv3dBody::Winograd64.tile()),
     ];
+    println!(); // Separate the first marker from libtest's test-name prefix.
     for (symbol, tile) in symbols {
         assert!(
             baked_pipeline(&dev.device, "conv3d", symbol, GATE_PASSING.constants(tile)).is_ok(),

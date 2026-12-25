@@ -310,7 +310,8 @@ SCRATCHY_KERNEL(conv3d_store_past_f16, conv3d_store_past_impl<half>)
 // Fresh separable transforms: baked shapes, masked causal input, and fp32 U/V/M.
 #if SCRATCHY_COMPILES(conv3d_winograd_weight_bf16) || SCRATCHY_COMPILES(conv3d_winograd_weight_f16) || \
     SCRATCHY_COMPILES(conv3d_winograd_input_bf16) || SCRATCHY_COMPILES(conv3d_winograd_input_f16) || \
-    SCRATCHY_COMPILES(conv3d_winograd_output_bf16) || SCRATCHY_COMPILES(conv3d_winograd_output_f16)
+    SCRATCHY_COMPILES(conv3d_winograd_output_bf16) || SCRATCHY_COMPILES(conv3d_winograd_output_f16) || \
+    SCRATCHY_COMPILES(conv3d_winograd_gemm)
 #include "winograd_transforms.h"
 SCRATCHY_CONSTANT(uint, N, 4);
 SCRATCHY_CONSTANT(uint, KH, 6);
@@ -321,7 +322,11 @@ constant constexpr uint TH = (H + WINOGRAD_OUT - 1) / WINOGRAD_OUT;
 constant constexpr uint TW = (W + WINOGRAD_OUT - 1) / WINOGRAD_OUT;
 constant constexpr uint TILES = TH * TW;
 constant constexpr uint SOURCES = F + KT - 1;
+#endif
 
+#if SCRATCHY_COMPILES(conv3d_winograd_weight_bf16) || SCRATCHY_COMPILES(conv3d_winograd_weight_f16) || \
+    SCRATCHY_COMPILES(conv3d_winograd_input_bf16) || SCRATCHY_COMPILES(conv3d_winograd_input_f16) || \
+    SCRATCHY_COMPILES(conv3d_winograd_output_bf16) || SCRATCHY_COMPILES(conv3d_winograd_output_f16)
 template <uint I, uint O>
 inline void winograd_transform(
     constant const float (&a)[O][I],
@@ -477,16 +482,11 @@ SCRATCHY_KERNEL(conv3d_winograd_output_f16, conv3d_winograd_output_impl<half>)
 #endif
 
 #if SCRATCHY_COMPILES(conv3d_winograd_gemm)
-#include "winograd_transforms.h"
-SCRATCHY_CONSTANT(uint, N, 4);
-SCRATCHY_CONSTANT(uint, KH, 6);
-SCRATCHY_CONSTANT(uint, KW, 7);
 SCRATCHY_CONSTANT(int, CONV_BM, 8);
 SCRATCHY_CONSTANT(int, CONV_BN, 9);
 SCRATCHY_CONSTANT(int, CONV_BK, 10);
 SCRATCHY_CONSTANT(int, CONV_WM, 11);
 SCRATCHY_CONSTANT(int, CONV_WN, 12);
-static_assert(KH == WINOGRAD_FILTER && KW == WINOGRAD_FILTER, "Winograd needs 3x3 spatial taps");
 
 using WinogradFrag = mlx::steel::MMATile<float, 1, 1>::MMAFrag_t;
 constant constexpr int WINOGRAD_LANES =
@@ -504,9 +504,6 @@ void conv3d_winograd_gemm(
     ushort group [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]])
 {
-    constexpr uint tiles = ((H + WINOGRAD_OUT - 1) / WINOGRAD_OUT) *
-                           ((W + WINOGRAD_OUT - 1) / WINOGRAD_OUT);
-    constexpr uint lda = (F + KT - 1) * C;
     constexpr uint k = KT * C;
     constexpr short ld = CONV_BK + sizeof(float4) / sizeof(float);
     using LoaderA = mlx::steel::BlockLoader<float, CONV_BM, CONV_BK, ld, 1, WINOGRAD_THREADS>;
@@ -520,9 +517,10 @@ void conv3d_winograd_gemm(
     const uint n0 = block.y * CONV_BN;
     const uint coord = block.z / F;
     const uint f = block.z % F;
-    const short m_rows = short(min(uint(CONV_BM), tiles - m0));
+    const short m_rows = short(min(uint(CONV_BM), TILES - m0));
     const short n_rows = short(min(uint(CONV_BN), N - n0));
-    LoaderA load_a(v + (size_t(coord) * tiles + m0) * lda + f * C, lda, a, group, lane);
+    LoaderA load_a(v + (size_t(coord) * TILES + m0) * (SOURCES * C) + f * C,
+                   SOURCES * C, a, group, lane);
     LoaderB load_b(u + (size_t(coord) * N + n0) * k, k, b, group, lane);
     MMA mma(group, lane);
     for (uint k0 = 0; k0 < k; k0 += CONV_BK) {
@@ -543,6 +541,6 @@ void conv3d_winograd_gemm(
         load_a.next();
         load_b.next();
     }
-    mma.store_result_safe(m + (size_t(block.z) * tiles + m0) * N + n0, N, short2(n_rows, m_rows));
+    mma.store_result_safe(m + (size_t(block.z) * TILES + m0) * N + n0, N, short2(n_rows, m_rows));
 }
 #endif
