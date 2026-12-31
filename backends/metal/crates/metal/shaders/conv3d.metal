@@ -308,10 +308,19 @@ SCRATCHY_KERNEL(conv3d_store_past_f16, conv3d_store_past_impl<half>)
 
 // F(6x6,3x3), with MLX v0.32.4 conv.metal's coefficients from src/winograd.rs.
 // Fresh separable transforms: baked shapes, masked causal input, and fp32 U/V/M.
-#if SCRATCHY_COMPILES(conv3d_winograd_weight_bf16) || SCRATCHY_COMPILES(conv3d_winograd_weight_f16) || \
-    SCRATCHY_COMPILES(conv3d_winograd_input_bf16) || SCRATCHY_COMPILES(conv3d_winograd_input_f16) || \
-    SCRATCHY_COMPILES(conv3d_winograd_output_bf16) || SCRATCHY_COMPILES(conv3d_winograd_output_f16) || \
-    SCRATCHY_COMPILES(conv3d_winograd_gemm)
+// The transform family's membership, named once: the six transform symbols the
+// shared preamble and the transform section both select on. Identical on every
+// include of this shader in a bake batch, so each re-encounter is the legal
+// benign redefinition; SCRATCHY_COMPILES expands at the `#if`, after the bake
+// has defined the kernel's own SCRATCHY_KERNEL_<symbol>.
+#define WINOGRAD_TRANSFORM (SCRATCHY_COMPILES(conv3d_winograd_weight_bf16) || \
+    SCRATCHY_COMPILES(conv3d_winograd_weight_f16) || \
+    SCRATCHY_COMPILES(conv3d_winograd_input_bf16) || \
+    SCRATCHY_COMPILES(conv3d_winograd_input_f16) || \
+    SCRATCHY_COMPILES(conv3d_winograd_output_bf16) || \
+    SCRATCHY_COMPILES(conv3d_winograd_output_f16))
+
+#if WINOGRAD_TRANSFORM || SCRATCHY_COMPILES(conv3d_winograd_gemm)
 #include "winograd_transforms.h"
 SCRATCHY_CONSTANT(uint, N, 4);
 SCRATCHY_CONSTANT(uint, KH, 6);
@@ -324,9 +333,7 @@ constant constexpr uint TILES = TH * TW;
 constant constexpr uint SOURCES = F + KT - 1;
 #endif
 
-#if SCRATCHY_COMPILES(conv3d_winograd_weight_bf16) || SCRATCHY_COMPILES(conv3d_winograd_weight_f16) || \
-    SCRATCHY_COMPILES(conv3d_winograd_input_bf16) || SCRATCHY_COMPILES(conv3d_winograd_input_f16) || \
-    SCRATCHY_COMPILES(conv3d_winograd_output_bf16) || SCRATCHY_COMPILES(conv3d_winograd_output_f16)
+#if WINOGRAD_TRANSFORM
 template <uint I, uint O>
 inline void winograd_transform(
     constant const float (&a)[O][I],
