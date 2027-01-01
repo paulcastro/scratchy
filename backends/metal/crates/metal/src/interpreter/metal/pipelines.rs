@@ -144,7 +144,6 @@ pub enum Conv3dBody {
     Steel64,
     Steel32,
     Winograd64,
-    Winograd32,
 }
 
 /// The steel bodies' baked tile slots (BM, BN, BK, WM, WN).
@@ -157,13 +156,8 @@ impl Conv3dBody {
         match self {
             Self::Direct => None,
             Self::Steel64 | Self::Winograd64 => Some(STEEL64_TILE),
-            Self::Steel32 | Self::Winograd32 => Some(STEEL32_TILE),
+            Self::Steel32 => Some(STEEL32_TILE),
         }
-    }
-
-    /// Whether the tile serves a staged Winograd GEMM rather than a spatial convolution.
-    pub const fn is_winograd(self) -> bool {
-        matches!(self, Self::Winograd64 | Self::Winograd32)
     }
 }
 

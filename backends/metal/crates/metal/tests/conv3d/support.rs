@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use super::backend;
 use backend::aot::{BakedPipeline, baked_pipeline};
-use backend::interpreter::metal::pipelines::Conv3dBody;
 use backend::mtl4_dispatch::{Buffer, Device, Dtype, Pipeline, build_arg_table, wait_drained};
 use backend::residency::MetalResidencySet;
 use backend::specialized_pipeline_cache::ConstantValue;
@@ -93,6 +92,7 @@ impl<'a> Dispatch<'a> {
 pub(super) struct WinogradPipelines {
     stages: [BakedPipeline; 4],
     tile: [usize; 5],
+    gemm_threads: usize,
     dims: Dims,
 }
 
@@ -105,8 +105,8 @@ pub(super) struct Bindings<'a> {
 }
 
 impl WinogradPipelines {
-    pub(super) fn bake(device: &Device, dims: Dims, dtype: Dtype, body: Conv3dBody) -> Self {
-        let tile = body.tile().expect("Winograd GEMM tile");
+    pub(super) fn bake(device: &Device, dims: Dims, dtype: Dtype, tile: Option<[i32; 5]>) -> Self {
+        let tile = tile.expect("Winograd GEMM tile");
         let stages = ["weight", "input", "gemm", "output"].map(|stage| {
             let (symbol, tile) = if stage == "gemm" {
                 ("conv3d_winograd_gemm".to_owned(), Some(tile))
@@ -116,11 +116,21 @@ impl WinogradPipelines {
             baked_pipeline(device, "conv3d", &symbol, dims.constants(tile))
                 .unwrap_or_else(|e| panic!("{symbol}: {e}"))
         });
+        // The GEMM's launch width comes from the baked pipeline, never a host-side
+        // restatement: the shader declares max_total_threads_per_threadgroup.
+        let gemm_threads = stages[2].maxTotalThreadsPerThreadgroup();
+        assert!(gemm_threads > 0);
         Self {
             stages,
             tile: tile.map(|v| usize::try_from(v).expect("positive tile")),
+            gemm_threads,
             dims,
         }
+    }
+
+    /// The GEMM's launch width as its baked pipeline declares it.
+    pub(super) fn gemm_threads(&self) -> usize {
+        self.gemm_threads
     }
 
     pub(super) fn dispatches<'a>(&'a self, b: Bindings<'a>) -> [Dispatch<'a>; 4] {
@@ -129,7 +139,7 @@ impl WinogradPipelines {
         let [u, v, m] = b.scratch;
         let [f, _, _, c, n, kt, ..] = self.dims.0;
         let t = self.dims.tiles();
-        let [bm, bn, _, wm, wn] = self.tile;
+        let [bm, bn, ..] = self.tile;
         let mut input_buffers = vec![v, b.x];
         input_buffers.extend(b.past); // KT=1 specializes out the past binding.
         [
@@ -149,7 +159,7 @@ impl WinogradPipelines {
                     height: n.div_ceil(bn),
                     depth: ALPHA * ALPHA * f,
                 },
-                threads: size(wm * wn * 32),
+                threads: size(self.gemm_threads),
                 barrier_before: true,
             },
             Dispatch::linear(output, vec![b.out, m], f * t * n, TRANSFORM_THREADS, true),

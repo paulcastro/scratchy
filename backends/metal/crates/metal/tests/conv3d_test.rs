@@ -21,7 +21,7 @@ use winograd_support::{ALPHA, Bindings, Dims, OUT, Oracle, PastStore, WinogradPi
 // 13 shapes at two dtypes per body, two more per steel tile and dtype,
 // plus one stale-history control per steel tile.
 const BASE_CASES: usize = 88;
-const WINOGRAD_BODIES: [Conv3dBody; 2] = [Conv3dBody::Winograd64, Conv3dBody::Winograd32];
+const WINOGRAD_BODIES: [Conv3dBody; 1] = [Conv3dBody::Winograd64];
 const WINOGRAD_DTYPES: [Dtype; 2] = [Dtype::Bf16, Dtype::F16];
 const WINOGRAD_TAPS: [usize; 2] = [3, 1];
 const WINOGRAD_FRAMES: [usize; 2] = [1, 4];
@@ -32,10 +32,13 @@ const WITNESS_TILE_CORNERS: [[usize; 2]; 2] = [[OUT, OUT], [2 * OUT, 2 * OUT]];
 const WINOGRAD_HEALTHY: usize = WINOGRAD_BODIES.len()
     * WINOGRAD_DTYPES.len()
     * (WINOGRAD_SHAPES.len() * WINOGRAD_TAPS.len() * WINOGRAD_FRAMES.len() + 1);
+// The gate-passing shape once more per dtype, Steel32's tile baked into the GEMM.
+const WINOGRAD_STEEL32_GATE: usize = WINOGRAD_DTYPES.len();
 const WINOGRAD_WITNESSES: usize =
     WINOGRAD_BODIES.len() * (WITNESS_TAPS.len() * ALPHA * WITNESS_TILE_CORNERS.len() + 2);
-const CASES: usize = BASE_CASES + WINOGRAD_HEALTHY + WINOGRAD_WITNESSES;
-const _: () = assert!(CASES == 240);
+// 88 legacy + 78 Winograd: 26 healthy + 2 steel32-tile gates + 50 witnesses.
+const CASES: usize = BASE_CASES + WINOGRAD_HEALTHY + WINOGRAD_STEEL32_GATE + WINOGRAD_WITNESSES;
+const _: () = assert!(CASES == 166);
 const STEEL_BODIES: [Conv3dBody; 2] = [Conv3dBody::Steel64, Conv3dBody::Steel32];
 const DIRECT_THREADS: usize = 256;
 const STORE_THREADS: usize = 256;
@@ -433,7 +436,7 @@ struct WinogradCase {
     name: String,
     dims: Dims,
     dtype: Dtype,
-    body: Conv3dBody,
+    tile: Option<[i32; 5]>,
 }
 
 fn run_winograd_case(
@@ -446,7 +449,7 @@ fn run_winograd_case(
         name,
         dims,
         dtype,
-        body,
+        tile,
     } = case;
     let [f, h, w, c, n, kt, ..] = dims.0;
     let frame = h * w * c;
@@ -463,7 +466,9 @@ fn run_winograd_case(
         storage[len..].fill(SENTINEL);
         shared_slice(device, &storage)
     });
-    let pipelines = WinogradPipelines::bake(device, dims, dtype, body);
+    let pipelines = WinogradPipelines::bake(device, dims, dtype, tile);
+    // The launch width comes from the baked pipeline, never a host-side restatement.
+    println!("\nGEMM-THREADS {name} = {}", pipelines.gemm_threads());
     let mut stages = Vec::from(pipelines.dispatches(Bindings {
         out: &out,
         x: &x,
@@ -542,7 +547,7 @@ fn conv3d_winograd_healthy() {
                         name,
                         dims,
                         dtype,
-                        body,
+                        tile: body.tile(),
                     },
                     Operands::seeded(dims, dtype),
                     &[],
@@ -551,7 +556,29 @@ fn conv3d_winograd_healthy() {
             }
         }
     }
-    assert_eq!(passed, WINOGRAD_HEALTHY);
+    // The gate-passing shape once more per dtype: the Winograd64 stages with
+    // Steel32's tile baked into the GEMM's slots 8-12, so the smaller GEMM
+    // tiling stays tested without a Winograd32 body.
+    let [f, h, w, c, n, kt, ..] = GATE_PASSING.0;
+    for dtype in WINOGRAD_DTYPES {
+        let name = format!(
+            "conv3d_winograd/{}/f{f}-{h}x{w}-{c}to{n}/{kt}x3x3/gate/steel32-tile",
+            dtype.tag()
+        );
+        run_winograd_case(
+            &dev.device,
+            WinogradCase {
+                name,
+                dims: GATE_PASSING,
+                dtype,
+                tile: Conv3dBody::Steel32.tile(),
+            },
+            Operands::seeded(GATE_PASSING, dtype),
+            &[],
+        );
+        passed += 1;
+    }
+    assert_eq!(passed, WINOGRAD_HEALTHY + WINOGRAD_STEEL32_GATE);
 }
 
 fn witness_dims(kt: usize) -> Dims {
@@ -589,7 +616,7 @@ fn conv3d_winograd_witness_diagonal() {
                             name,
                             dims,
                             dtype: Dtype::Bf16,
-                            body,
+                            tile: body.tile(),
                         },
                         operands,
                         &[(pixel * n, 1.0, 0.1)],
@@ -621,7 +648,7 @@ fn conv3d_winograd_witness_two_slots() {
                 name,
                 dims,
                 dtype: Dtype::Bf16,
-                body,
+                tile: body.tile(),
             },
             operands,
             &[(pixel * n, 1.0, 0.2)],
@@ -649,7 +676,7 @@ fn conv3d_winograd_witness_offcentre() {
                 name,
                 dims,
                 dtype: Dtype::Bf16,
-                body,
+                tile: body.tile(),
             },
             operands,
             &[((pixel + w) * n, 1.0, 0.1), ((pixel + 1) * n, 0.0, 0.1)],
